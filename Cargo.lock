@@ -488,7 +488,17 @@ name = "rustorm"
 version = "0.1.0"
 dependencies = [
  "postgres",
+ "rustorm-macros",
  "thiserror",
+]
+
+[[package]]
+name = "rustorm-macros"
+version = "0.1.0"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn",
 ]
 
 [[package]]

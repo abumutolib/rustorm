@@ -1,0 +1,14 @@
+[package]
+name = "rustorm-macros"
+version = "0.1.0"
+edition = "2021"
+description = "Derive macros for rustorm Entity Framework-style ORM"
+license = "MIT"
+
+[lib]
+proc-macro = true
+
+[dependencies]
+syn = { version = "2.0", features = ["full"] }
+quote = "1.0"
+proc-macro2 = "1.0"
