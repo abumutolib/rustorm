@@ -23,7 +23,7 @@ use syn::{parse_macro_input, DeriveInput, Data, Fields};
 ///     email: String,
 /// }
 /// ```
-#[proc_macro_derive(Entity, attributes(table, primary_key, auto_increment, column, foreign_key))]
+#[proc_macro_derive(Entity, attributes(table, primary_key, auto_increment, column, foreign_key, soft_delete, row_version))]
 pub fn derive_entity(input: TokenStream) -> TokenStream {
     let input = parse_macro_input!(input as DeriveInput);
     impl_entity(&input)
@@ -51,15 +51,29 @@ fn impl_entity(input: &DeriveInput) -> TokenStream {
     let mut fk_columns: Vec<String> = Vec::new();
     let mut fk_ref_tables: Vec<String> = Vec::new();
     let mut fk_ref_columns: Vec<String> = Vec::new();
+    let mut col_sql_types: Vec<String> = Vec::new();
+    let mut col_nullables: Vec<bool> = Vec::new();
+    let mut col_is_pk: Vec<bool> = Vec::new();
+    let mut col_is_auto: Vec<bool> = Vec::new();
+    let mut row_version_col: Option<String> = None;
+    let mut row_version_ident: Option<syn::Ident> = None;
+
+    // Parse struct-level #[soft_delete] / #[soft_delete("column")]
+    let soft_delete_col = parse_soft_delete(input);
 
     for field in fields.iter() {
         let ident = field.ident.as_ref().unwrap().clone();
         let col_name = parse_column_name(field);
         let is_pk = has_attr(&field.attrs, "primary_key");
         let is_auto = has_attr(&field.attrs, "auto_increment");
+        let (sql_type, nullable) = rust_type_to_sql(&field.ty, is_auto);
 
         all_columns.push(col_name.clone());
         all_idents.push(ident.clone());
+        col_sql_types.push(sql_type);
+        col_nullables.push(nullable);
+        col_is_pk.push(is_pk);
+        col_is_auto.push(is_auto);
 
         if is_pk {
             pk_column = col_name.clone();
@@ -70,6 +84,11 @@ fn impl_entity(input: &DeriveInput) -> TokenStream {
             fk_columns.push(col_name.clone());
             fk_ref_tables.push(ref_table);
             fk_ref_columns.push(ref_column);
+        }
+
+        if has_attr(&field.attrs, "row_version") {
+            row_version_col = Some(col_name.clone());
+            row_version_ident = Some(ident.clone());
         }
 
         if !is_auto {
@@ -96,6 +115,24 @@ fn impl_entity(input: &DeriveInput) -> TokenStream {
     }
 
     let pk_ident = pk_ident.expect("Entity must have at least one field");
+
+    // Generate soft_delete_column() body
+    let soft_delete_body = match &soft_delete_col {
+        Some(col) => quote! { Some(#col) },
+        None => quote! { None },
+    };
+
+    // Generate row_version_column() / row_version_value() body
+    let row_version_col_body = match &row_version_col {
+        Some(col) => quote! { Some(#col) },
+        None => quote! { None },
+    };
+    let row_version_val_body = match &row_version_ident {
+        Some(rv_ident) => quote! {
+            Some(Box::new(self.#rv_ident.clone()))
+        },
+        None => quote! { None },
+    };
 
     let expanded = quote! {
         impl rustorm::Entity for #name {
@@ -150,6 +187,40 @@ fn impl_entity(input: &DeriveInput) -> TokenStream {
                     }),*
                 ]
             }
+
+            fn table_def() -> rustorm::__private::TableDef {
+                rustorm::__private::TableDef {
+                    name: #table_name.to_string(),
+                    columns: vec![
+                        #(rustorm::__private::ColumnDef {
+                            name: #all_columns.to_string(),
+                            sql_type: #col_sql_types.to_string(),
+                            is_primary_key: #col_is_pk,
+                            nullable: #col_nullables,
+                            is_auto_increment: #col_is_auto,
+                        }),*
+                    ],
+                    foreign_keys: vec![
+                        #(rustorm::__private::ForeignKeyConstraint {
+                            column: #fk_columns.to_string(),
+                            referenced_table: #fk_ref_tables.to_string(),
+                            referenced_column: #fk_ref_columns.to_string(),
+                        }),*
+                    ],
+                }
+            }
+
+            fn soft_delete_column() -> Option<&'static str> {
+                #soft_delete_body
+            }
+
+            fn row_version_column() -> Option<&'static str> {
+                #row_version_col_body
+            }
+
+            fn row_version_value(&self) -> Option<Box<dyn rustorm::__private::ToSql + Sync + Send>> {
+                #row_version_val_body
+            }
         }
     };
 
@@ -194,6 +265,50 @@ fn parse_foreign_key(attrs: &[syn::Attribute]) -> Option<(String, String)> {
                 panic!("#[foreign_key] requires exactly 2 arguments: referenced_table, referenced_column");
             }
             return Some((args[0].clone(), args[1].clone()));
+        }
+    }
+    None
+}
+
+/// Map a Rust type AST to a PostgreSQL SQL type string + nullable flag.
+fn rust_type_to_sql(ty: &syn::Type, is_auto: bool) -> (String, bool) {
+    let type_str = quote!(#ty).to_string().replace(' ', "");
+
+    // Handle Option<T> → nullable
+    if let Some(inner) = type_str.strip_prefix("Option<").and_then(|s| s.strip_suffix('>')) {
+        let (sql, _) = map_base_type(inner, is_auto);
+        return (sql, true);
+    }
+
+    let (sql, nullable) = map_base_type(&type_str, is_auto);
+    (sql, nullable)
+}
+
+fn map_base_type(type_str: &str, is_auto: bool) -> (String, bool) {
+    let sql = match type_str {
+        "i16" => if is_auto { "SMALLSERIAL" } else { "SMALLINT" },
+        "i32" => if is_auto { "SERIAL" } else { "INTEGER" },
+        "i64" => if is_auto { "BIGSERIAL" } else { "BIGINT" },
+        "f32" => "REAL",
+        "f64" => "DOUBLE PRECISION",
+        "bool" => "BOOLEAN",
+        "String" => "TEXT",
+        "Vec<u8>" => "BYTEA",
+        _ => "TEXT",  // fallback
+    };
+    (sql.to_string(), false)
+}
+
+/// Parse #[soft_delete] or #[soft_delete("column_name")] from struct-level attributes.
+fn parse_soft_delete(input: &DeriveInput) -> Option<String> {
+    for attr in &input.attrs {
+        if attr.path().is_ident("soft_delete") {
+            // Try to parse argument: #[soft_delete("column_name")]
+            if let Ok(lit) = attr.parse_args::<syn::LitStr>() {
+                return Some(lit.value());
+            }
+            // No argument: default to "is_deleted"
+            return Some("is_deleted".to_string());
         }
     }
     None

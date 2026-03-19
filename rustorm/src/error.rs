@@ -17,6 +17,9 @@ pub enum OrmError {
     #[error("Migration error: {0}")]
     Migration(String),
 
+    #[error("Concurrency conflict: {0}")]
+    Concurrency(String),
+
     #[error("Unknown error: {0}")]
     Unknown(String),
 }

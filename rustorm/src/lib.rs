@@ -7,6 +7,10 @@ pub mod types;
 pub mod query;
 pub mod tracking;
 pub mod relation;
+pub mod migration;
+pub mod interceptor;
+pub mod pool;
+pub mod seed;
 pub mod prelude;
 
 // Core re-exports
@@ -26,5 +30,6 @@ pub mod __private {
     pub use postgres::types::ToSql;
     pub use postgres::Row;
     pub use crate::relation::types::ForeignKeyDef;
+    pub use crate::migration::schema::{TableDef, ColumnDef, ForeignKeyConstraint};
 }
 

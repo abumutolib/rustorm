@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::marker::PhantomData;
+use std::sync::Arc;
 use postgres::Client;
 use postgres::types::ToSql;
 
@@ -7,6 +8,7 @@ use crate::entity::Entity;
 use crate::error::OrmResult;
 use crate::query::filter::{WhereClause, WhereGroup};
 use crate::relation::types::{Related, WithOne};
+use crate::interceptor::{self, QueryInterceptor};
 
 /// Sort direction for ORDER BY clauses.
 #[derive(Clone)]
@@ -32,6 +34,8 @@ pub enum SortOrder {
 pub struct QueryBuilder<'a, T: Entity> {
     client: &'a mut Client,
     where_groups: Vec<WhereGroup>,
+    raw_filters: Vec<String>,
+    interceptors: Vec<Arc<dyn QueryInterceptor>>,
     order_clauses: Vec<(String, SortOrder)>,
     limit_val: Option<i64>,
     offset_val: Option<i64>,
@@ -39,10 +43,16 @@ pub struct QueryBuilder<'a, T: Entity> {
 }
 
 impl<'a, T: Entity> QueryBuilder<'a, T> {
-    pub(crate) fn new(client: &'a mut Client) -> Self {
+    pub(crate) fn with_filters(
+        client: &'a mut Client,
+        raw_filters: Vec<String>,
+        interceptors: Vec<Arc<dyn QueryInterceptor>>,
+    ) -> Self {
         QueryBuilder {
             client,
             where_groups: Vec::new(),
+            raw_filters,
+            interceptors,
             order_clauses: Vec::new(),
             limit_val: None,
             offset_val: None,
@@ -244,10 +254,10 @@ impl<'a, T: Entity> QueryBuilder<'a, T> {
 
     /// Execute the query and return all matching entities.
     pub fn to_list(self) -> OrmResult<Vec<T>> {
-        let (sql, param_boxes, client) = self.into_select_parts();
+        let (sql, param_boxes, interceptors, client) = self.into_select_parts();
         let param_refs: Vec<&(dyn ToSql + Sync)> =
             param_boxes.iter().map(|p| p.as_ref() as &(dyn ToSql + Sync)).collect();
-        let rows = client.query(&sql, &param_refs)?;
+        let rows = interceptor::intercepted_query(&interceptors, client, &sql, &param_refs)?;
         Ok(rows.iter().map(T::from_row).collect())
     }
 
@@ -284,50 +294,50 @@ impl<'a, T: Entity> QueryBuilder<'a, T> {
 
     /// Count matching rows.
     pub fn count(self) -> OrmResult<i64> {
-        let (sql, param_boxes, client) = self.into_aggregate_parts("COUNT(*)");
+        let (sql, param_boxes, interceptors, client) = self.into_aggregate_parts("COUNT(*)");
         let param_refs: Vec<&(dyn ToSql + Sync)> =
             param_boxes.iter().map(|p| p.as_ref() as &(dyn ToSql + Sync)).collect();
-        let rows = client.query(&sql, &param_refs)?;
+        let rows = interceptor::intercepted_query(&interceptors, client, &sql, &param_refs)?;
         Ok(rows[0].get(0))
     }
 
     /// SUM of a column. Returns `None` if no rows match.
     pub fn sum(self, column: &str) -> OrmResult<Option<f64>> {
         let expr = format!("SUM({}::float8)", column);
-        let (sql, param_boxes, client) = self.into_aggregate_parts(&expr);
+        let (sql, param_boxes, interceptors, client) = self.into_aggregate_parts(&expr);
         let param_refs: Vec<&(dyn ToSql + Sync)> =
             param_boxes.iter().map(|p| p.as_ref() as &(dyn ToSql + Sync)).collect();
-        let rows = client.query(&sql, &param_refs)?;
+        let rows = interceptor::intercepted_query(&interceptors, client, &sql, &param_refs)?;
         Ok(rows[0].get(0))
     }
 
     /// AVG of a column. Returns `None` if no rows match.
     pub fn avg(self, column: &str) -> OrmResult<Option<f64>> {
         let expr = format!("AVG({}::float8)", column);
-        let (sql, param_boxes, client) = self.into_aggregate_parts(&expr);
+        let (sql, param_boxes, interceptors, client) = self.into_aggregate_parts(&expr);
         let param_refs: Vec<&(dyn ToSql + Sync)> =
             param_boxes.iter().map(|p| p.as_ref() as &(dyn ToSql + Sync)).collect();
-        let rows = client.query(&sql, &param_refs)?;
+        let rows = interceptor::intercepted_query(&interceptors, client, &sql, &param_refs)?;
         Ok(rows[0].get(0))
     }
 
     /// MIN of a column. Returns `None` if no rows match.
     pub fn min(self, column: &str) -> OrmResult<Option<f64>> {
         let expr = format!("MIN({}::float8)", column);
-        let (sql, param_boxes, client) = self.into_aggregate_parts(&expr);
+        let (sql, param_boxes, interceptors, client) = self.into_aggregate_parts(&expr);
         let param_refs: Vec<&(dyn ToSql + Sync)> =
             param_boxes.iter().map(|p| p.as_ref() as &(dyn ToSql + Sync)).collect();
-        let rows = client.query(&sql, &param_refs)?;
+        let rows = interceptor::intercepted_query(&interceptors, client, &sql, &param_refs)?;
         Ok(rows[0].get(0))
     }
 
     /// MAX of a column. Returns `None` if no rows match.
     pub fn max(self, column: &str) -> OrmResult<Option<f64>> {
         let expr = format!("MAX({}::float8)", column);
-        let (sql, param_boxes, client) = self.into_aggregate_parts(&expr);
+        let (sql, param_boxes, interceptors, client) = self.into_aggregate_parts(&expr);
         let param_refs: Vec<&(dyn ToSql + Sync)> =
             param_boxes.iter().map(|p| p.as_ref() as &(dyn ToSql + Sync)).collect();
-        let rows = client.query(&sql, &param_refs)?;
+        let rows = interceptor::intercepted_query(&interceptors, client, &sql, &param_refs)?;
         Ok(rows[0].get(0))
     }
 
@@ -344,10 +354,10 @@ impl<'a, T: Entity> QueryBuilder<'a, T> {
     ///     .include_many::<Post>("user_id")?;
     /// ```
     pub fn include_many<R: Entity>(self, fk_column: &str) -> OrmResult<Vec<Related<T, R>>> {
-        let (sql, param_boxes, client) = self.into_select_parts();
+        let (sql, param_boxes, interceptors, client) = self.into_select_parts();
         let param_refs: Vec<&(dyn ToSql + Sync)> =
             param_boxes.iter().map(|p| p.as_ref() as &(dyn ToSql + Sync)).collect();
-        let parent_rows = client.query(&sql, &param_refs)?;
+        let parent_rows = interceptor::intercepted_query(&interceptors, client, &sql, &param_refs)?;
         if parent_rows.is_empty() {
             return Ok(Vec::new());
         }
@@ -392,10 +402,10 @@ impl<'a, T: Entity> QueryBuilder<'a, T> {
     ///     .include_one::<User>("user_id")?;
     /// ```
     pub fn include_one<R: Entity>(self, fk_column: &str) -> OrmResult<Vec<WithOne<T, R>>> {
-        let (sql, param_boxes, client) = self.into_select_parts();
+        let (sql, param_boxes, interceptors, client) = self.into_select_parts();
         let param_refs: Vec<&(dyn ToSql + Sync)> =
             param_boxes.iter().map(|p| p.as_ref() as &(dyn ToSql + Sync)).collect();
-        let parent_rows = client.query(&sql, &param_refs)?;
+        let parent_rows = interceptor::intercepted_query(&interceptors, client, &sql, &param_refs)?;
         if parent_rows.is_empty() {
             return Ok(Vec::new());
         }
@@ -512,11 +522,11 @@ impl<'a, T: Entity> QueryBuilder<'a, T> {
         sql
     }
 
-    /// Consume self, build a SELECT query, and return (sql, owned_params, client).
+    /// Consume self, build a SELECT query, and return (sql, owned_params, interceptors, client).
     fn into_select_parts(
         self,
-    ) -> (String, Vec<Box<dyn ToSql + Sync + Send>>, &'a mut Client) {
-        let (where_sql, owned_params) = Self::build_where_owned(self.where_groups);
+    ) -> (String, Vec<Box<dyn ToSql + Sync + Send>>, Vec<Arc<dyn QueryInterceptor>>, &'a mut Client) {
+        let (where_sql, owned_params) = Self::build_where_owned(self.where_groups, &self.raw_filters);
         let order_sql = Self::build_order_sql(&self.order_clauses);
         let limit_offset_sql = Self::build_limit_offset_sql(self.limit_val, self.offset_val);
 
@@ -529,15 +539,15 @@ impl<'a, T: Entity> QueryBuilder<'a, T> {
             limit_offset_sql
         );
 
-        (sql, owned_params, self.client)
+        (sql, owned_params, self.interceptors, self.client)
     }
 
-    /// Consume self, build an aggregate query, and return (sql, owned_params, client).
+    /// Consume self, build an aggregate query, and return (sql, owned_params, interceptors, client).
     fn into_aggregate_parts(
         self,
         aggregate_expr: &str,
-    ) -> (String, Vec<Box<dyn ToSql + Sync + Send>>, &'a mut Client) {
-        let (where_sql, owned_params) = Self::build_where_owned(self.where_groups);
+    ) -> (String, Vec<Box<dyn ToSql + Sync + Send>>, Vec<Arc<dyn QueryInterceptor>>, &'a mut Client) {
+        let (where_sql, owned_params) = Self::build_where_owned(self.where_groups, &self.raw_filters);
 
         let sql = format!(
             "SELECT {} FROM {}{}",
@@ -546,14 +556,15 @@ impl<'a, T: Entity> QueryBuilder<'a, T> {
             where_sql
         );
 
-        (sql, owned_params, self.client)
+        (sql, owned_params, self.interceptors, self.client)
     }
 
-    /// Build WHERE clause and extract owned parameter boxes from the groups.
+    /// Build WHERE clause from parameterized groups + raw filter strings.
     fn build_where_owned(
         where_groups: Vec<WhereGroup>,
+        raw_filters: &[String],
     ) -> (String, Vec<Box<dyn ToSql + Sync + Send>>) {
-        if where_groups.is_empty() {
+        if where_groups.is_empty() && raw_filters.is_empty() {
             return (String::new(), Vec::new());
         }
 
@@ -573,6 +584,15 @@ impl<'a, T: Entity> QueryBuilder<'a, T> {
         // Second pass: extract owned values (consumes the groups)
         for group in where_groups {
             collect_owned_params(group, &mut owned_params);
+        }
+
+        // Append raw filters (no parameters)
+        for filter in raw_filters {
+            fragments.push(filter.clone());
+        }
+
+        if fragments.is_empty() {
+            return (String::new(), Vec::new());
         }
 
         let where_sql = format!(" WHERE {}", fragments.join(" AND "));

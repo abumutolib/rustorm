@@ -1,9 +1,15 @@
+use std::collections::HashMap;
+use std::sync::Arc;
 use postgres::{Client, NoTls};
 use crate::entity::Entity;
 use crate::dbset::DbSet;
 use crate::config::DbConfig;
 use crate::error::OrmResult;
 use crate::tracking::tracker::ChangeTracker;
+use crate::migration::schema::TableDef;
+use crate::migration::migrator::{Migrator, MigrationResult};
+use crate::interceptor::QueryInterceptor;
+use crate::seed::DbSeeder;
 
 /// The central context for database operations — inspired by EF's `DbContext`.
 ///
@@ -26,6 +32,8 @@ use crate::tracking::tracker::ChangeTracker;
 pub struct DbContext {
     client: Client,
     tracker: ChangeTracker,
+    interceptors: Vec<Arc<dyn QueryInterceptor>>,
+    global_filters: HashMap<String, Vec<String>>,
 }
 
 impl DbContext {
@@ -39,6 +47,8 @@ impl DbContext {
         Ok(DbContext {
             client,
             tracker: ChangeTracker::new(),
+            interceptors: Vec::new(),
+            global_filters: HashMap::new(),
         })
     }
 
@@ -48,6 +58,8 @@ impl DbContext {
         Ok(DbContext {
             client,
             tracker: ChangeTracker::new(),
+            interceptors: Vec::new(),
+            global_filters: HashMap::new(),
         })
     }
 
@@ -58,6 +70,24 @@ impl DbContext {
         Ok(DbContext {
             client,
             tracker: ChangeTracker::new(),
+            interceptors: Vec::new(),
+            global_filters: HashMap::new(),
+        })
+    }
+
+    /// Create a context from an existing `postgres::Client`.
+    ///
+    /// Useful when obtaining connections from a `ConnectionPool`:
+    /// ```ignore
+    /// let client = pool.take()?;
+    /// let mut ctx = DbContext::from_client(client);
+    /// ```
+    pub fn from_client(client: Client) -> OrmResult<Self> {
+        Ok(DbContext {
+            client,
+            tracker: ChangeTracker::new(),
+            interceptors: Vec::new(),
+            global_filters: HashMap::new(),
         })
     }
 
@@ -66,8 +96,20 @@ impl DbContext {
     /// Get a `DbSet<T>` for the given entity type.
     ///
     /// Operations on `DbSet` execute **immediately** against the database.
+    /// Global filters and soft-delete filters are automatically applied.
     pub fn set<T: Entity>(&mut self) -> DbSet<'_, T> {
-        DbSet::new(&mut self.client)
+        let mut filters = self.global_filters
+            .get(T::table_name())
+            .cloned()
+            .unwrap_or_default();
+
+        // Automatically add soft-delete filter
+        if let Some(col) = T::soft_delete_column() {
+            filters.push(format!("{} = false", col));
+        }
+
+        let interceptors = self.interceptors.clone();
+        DbSet::new(&mut self.client, filters, interceptors)
     }
 
     // ─── Unit of Work (Change Tracking) ────────────────
@@ -150,5 +192,163 @@ impl DbContext {
     /// Get a mutable reference to the underlying `postgres::Client`.
     pub fn client(&mut self) -> &mut Client {
         &mut self.client
+    }
+
+    // ─── Migrations & Schema Management ─────────────────
+
+    /// Auto-migrate the database to match the given entity table definitions.
+    ///
+    /// Compares the desired schema against the actual database schema and
+    /// applies all necessary changes (CREATE, ALTER, DROP) in a single transaction.
+    ///
+    /// ```ignore
+    /// let result = ctx.migrate(&[
+    ///     User::table_def(),
+    ///     Post::table_def(),
+    /// ])?;
+    /// println!("{}", result);
+    /// ```
+    pub fn migrate(&mut self, tables: &[TableDef]) -> OrmResult<MigrationResult> {
+        let mut migrator = Migrator::new(&mut self.client);
+        migrator.auto_migrate(tables)
+    }
+
+    /// Preview the migration SQL without applying it.
+    ///
+    /// Returns the operations and SQL that *would* be executed.
+    pub fn migration_sql(&mut self, tables: &[TableDef]) -> OrmResult<MigrationResult> {
+        let mut migrator = Migrator::new(&mut self.client);
+        migrator.preview_migration(tables)
+    }
+
+    /// Ensure all tables exist (CREATE TABLE IF NOT EXISTS).
+    ///
+    /// Does not alter existing tables — only creates missing ones.
+    pub fn ensure_created(&mut self, tables: &[TableDef]) -> OrmResult<u64> {
+        let mut migrator = Migrator::new(&mut self.client);
+        migrator.ensure_tables(tables)
+    }
+
+    /// Drop all specified tables (CASCADE).
+    pub fn ensure_deleted(&mut self, table_names: &[&str]) -> OrmResult<u64> {
+        let mut migrator = Migrator::new(&mut self.client);
+        migrator.drop_tables(table_names)
+    }
+
+    /// Apply a named migration with explicit operations.
+    ///
+    /// If the migration was already applied, returns `Ok(0)`.
+    pub fn apply_migration(
+        &mut self,
+        name: &str,
+        ops: &[crate::migration::operations::MigrationOp],
+    ) -> OrmResult<u64> {
+        let mut migrator = Migrator::new(&mut self.client);
+        migrator.apply(name, ops)
+    }
+
+    /// List all applied migration names.
+    pub fn applied_migrations(&mut self) -> OrmResult<Vec<String>> {
+        let mut migrator = Migrator::new(&mut self.client);
+        migrator.applied_migrations()
+    }
+
+    /// Get a `Migrator` for advanced migration operations.
+    pub fn migrator(&mut self) -> Migrator<'_> {
+        Migrator::new(&mut self.client)
+    }
+
+    // ─── Interceptors & Logging ──────────────────────────
+
+    /// Add a query interceptor (logger, auditor, etc.).
+    ///
+    /// Interceptors receive events before and after every query.
+    ///
+    /// ```ignore
+    /// use std::sync::Arc;
+    /// ctx.add_interceptor(Arc::new(PrintLogger));
+    /// ctx.add_interceptor(Arc::new(SlowQueryLogger {
+    ///     threshold: Duration::from_millis(100),
+    /// }));
+    /// ```
+    pub fn add_interceptor(&mut self, interceptor: Arc<dyn QueryInterceptor>) {
+        self.interceptors.push(interceptor);
+    }
+
+    /// Remove all interceptors.
+    pub fn clear_interceptors(&mut self) {
+        self.interceptors.clear();
+    }
+
+    // ─── Global Query Filters ────────────────────────────
+
+    /// Add a global query filter for a specific entity type.
+    ///
+    /// The filter is a raw SQL condition that will be automatically
+    /// appended to all queries for the given entity type.
+    ///
+    /// Useful for multi-tenancy, soft delete, or row-level security.
+    ///
+    /// ```ignore
+    /// ctx.add_global_filter::<Post>("tenant_id = 1");
+    /// ctx.add_global_filter::<Post>("status = 'published'");
+    /// ```
+    pub fn add_global_filter<T: Entity>(&mut self, condition: &str) {
+        self.global_filters
+            .entry(T::table_name().to_string())
+            .or_default()
+            .push(condition.to_string());
+    }
+
+    /// Remove all global filters for a specific entity type.
+    pub fn clear_global_filters<T: Entity>(&mut self) {
+        self.global_filters.remove(T::table_name());
+    }
+
+    /// Remove all global filters for all entity types.
+    pub fn clear_all_global_filters(&mut self) {
+        self.global_filters.clear();
+    }
+
+    // ─── Explicit Transactions ───────────────────────────
+
+    /// Execute a closure within an explicit database transaction.
+    ///
+    /// The closure receives a raw `postgres::Transaction`.
+    /// On success, the transaction is committed; on error, it rolls back.
+    ///
+    /// ```ignore
+    /// ctx.transaction(|tx| {
+    ///     tx.execute("INSERT INTO users (name) VALUES ($1)", &[&"Alice"])?;
+    ///     tx.execute("INSERT INTO users (name) VALUES ($1)", &[&"Bob"])?;
+    ///     Ok(())
+    /// })?;
+    /// ```
+    pub fn transaction<F, R>(&mut self, f: F) -> OrmResult<R>
+    where
+        F: FnOnce(&mut postgres::Transaction<'_>) -> OrmResult<R>,
+    {
+        let mut tx = self.client.transaction()?;
+        let result = f(&mut tx)?;
+        tx.commit()?;
+        Ok(result)
+    }
+
+    // ─── Seeding ─────────────────────────────────────────
+
+    /// Seed the database using a `DbSeeder` implementation.
+    ///
+    /// ```ignore
+    /// struct AppSeeder;
+    /// impl DbSeeder for AppSeeder {
+    ///     fn seed(ctx: &mut DbContext) -> OrmResult<()> {
+    ///         ctx.set::<User>().add(&User { id: 0, name: "Admin".into() })?;
+    ///         Ok(())
+    ///     }
+    /// }
+    /// ctx.seed::<AppSeeder>()?;
+    /// ```
+    pub fn seed<S: DbSeeder>(&mut self) -> OrmResult<()> {
+        S::seed(self)
     }
 }

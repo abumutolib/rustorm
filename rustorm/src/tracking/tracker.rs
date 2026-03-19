@@ -1,5 +1,5 @@
 use crate::entity::Entity;
-use crate::error::OrmResult;
+use crate::error::{OrmError, OrmResult};
 use crate::tracking::state::EntityState;
 
 /// A pending change queued for execution on `save_changes()`.
@@ -12,6 +12,7 @@ pub(crate) struct PendingChange {
     pub state: EntityState,
     pub sql: String,
     pub params: Vec<Box<dyn postgres::types::ToSql + Sync + Send>>,
+    pub has_row_version: bool,
 }
 
 /// Tracks pending entity changes for batch execution.
@@ -51,36 +52,62 @@ impl ChangeTracker {
             state: EntityState::Added,
             sql,
             params,
+            has_row_version: false,
         });
     }
 
     /// Queue an UPDATE for the given entity (identified by its primary key).
+    /// Supports optimistic concurrency via `#[row_version]`.
     pub fn track_modified<T: Entity>(&mut self, entity: &T) {
         let columns = T::insert_columns();
-        let set_clauses: Vec<String> = columns
-            .iter()
-            .enumerate()
-            .map(|(i, col)| format!("{} = ${}", col, i + 1))
-            .collect();
+        let rv_col = T::row_version_column();
+        let all_params = entity.insert_params_owned();
 
-        let pk_placeholder = format!("${}", columns.len() + 1);
+        let mut set_clauses: Vec<String> = Vec::new();
+        let mut params: Vec<Box<dyn postgres::types::ToSql + Sync + Send>> = Vec::new();
+        let mut param_idx = 1usize;
+
+        for (col, param) in columns.iter().zip(all_params.into_iter()) {
+            if rv_col == Some(*col) {
+                continue; // row_version handled separately
+            }
+            set_clauses.push(format!("{} = ${}", col, param_idx));
+            params.push(param);
+            param_idx += 1;
+        }
+
+        // Auto-increment row version in SQL
+        if let Some(rv) = rv_col {
+            set_clauses.push(format!("{} = {} + 1", rv, rv));
+        }
+
+        // WHERE pk = $N
+        let mut where_parts = vec![format!("{} = ${}", T::primary_key(), param_idx)];
+        params.push(entity.primary_key_value_owned());
+        param_idx += 1;
+
+        // AND row_version = $N (concurrency check)
+        let has_rv = rv_col.is_some();
+        if rv_col.is_some() {
+            if let Some(rv_val) = entity.row_version_value() {
+                where_parts.push(format!("{} = ${}", rv_col.unwrap(), param_idx));
+                params.push(rv_val);
+            }
+        }
 
         let sql = format!(
-            "UPDATE {} SET {} WHERE {} = {}",
+            "UPDATE {} SET {} WHERE {}",
             T::table_name(),
             set_clauses.join(", "),
-            T::primary_key(),
-            pk_placeholder
+            where_parts.join(" AND ")
         );
-
-        let mut params = entity.insert_params_owned();
-        params.push(entity.primary_key_value_owned());
 
         self.pending.push(PendingChange {
             table_name: T::table_name(),
             state: EntityState::Modified,
             sql,
             params,
+            has_row_version: has_rv,
         });
     }
 
@@ -99,6 +126,7 @@ impl ChangeTracker {
             state: EntityState::Deleted,
             sql,
             params,
+            has_row_version: false,
         });
     }
 
@@ -115,6 +143,7 @@ impl ChangeTracker {
             state: EntityState::Deleted,
             sql,
             params: vec![Box::new(id)],
+            has_row_version: false,
         });
     }
 
@@ -138,7 +167,17 @@ impl ChangeTracker {
                 .iter()
                 .map(|p| p.as_ref() as &(dyn postgres::types::ToSql + Sync))
                 .collect();
-            total += tx.execute(&change.sql, &param_refs)?;
+            let rows = tx.execute(&change.sql, &param_refs)?;
+
+            // Concurrency check: row_version UPDATE affected 0 rows → conflict
+            if change.has_row_version && change.state == EntityState::Modified && rows == 0 {
+                return Err(OrmError::Concurrency(format!(
+                    "Concurrency conflict on {}: row was modified by another process",
+                    change.table_name
+                )));
+            }
+
+            total += rows;
         }
 
         tx.commit()?;
