@@ -24,6 +24,12 @@ pub struct ChangeTracker {
     pub(crate) pending: Vec<PendingChange>,
 }
 
+impl Default for ChangeTracker {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl ChangeTracker {
     pub fn new() -> Self {
         ChangeTracker {
@@ -34,9 +40,7 @@ impl ChangeTracker {
     /// Queue an INSERT for the given entity.
     pub fn track_added<T: Entity>(&mut self, entity: &T) {
         let columns = T::insert_columns();
-        let placeholders: Vec<String> = (1..=columns.len())
-            .map(|i| format!("${}", i))
-            .collect();
+        let placeholders: Vec<String> = (1..=columns.len()).map(|i| format!("${}", i)).collect();
 
         let sql = format!(
             "INSERT INTO {} ({}) VALUES ({})",
@@ -67,7 +71,7 @@ impl ChangeTracker {
         let mut params: Vec<Box<dyn postgres::types::ToSql + Sync + Send>> = Vec::new();
         let mut param_idx = 1usize;
 
-        for (col, param) in columns.iter().zip(all_params.into_iter()) {
+        for (col, param) in columns.iter().zip(all_params) {
             if rv_col == Some(*col) {
                 continue; // row_version handled separately
             }
@@ -88,9 +92,9 @@ impl ChangeTracker {
 
         // AND row_version = $N (concurrency check)
         let has_rv = rv_col.is_some();
-        if rv_col.is_some() {
+        if let Some(rv_col) = rv_col {
             if let Some(rv_val) = entity.row_version_value() {
-                where_parts.push(format!("{} = ${}", rv_col.unwrap(), param_idx));
+                where_parts.push(format!("{} = ${}", rv_col, param_idx));
                 params.push(rv_val);
             }
         }
@@ -130,8 +134,12 @@ impl ChangeTracker {
         });
     }
 
-    /// Queue a DELETE by primary key value (i32).
-    pub fn track_deleted_by_id<T: Entity>(&mut self, id: i32) {
+    /// Queue a DELETE by primary key value.
+    pub fn track_deleted_by_id<T, K>(&mut self, id: K)
+    where
+        T: Entity,
+        K: postgres::types::ToSql + Sync + Send + 'static,
+    {
         let sql = format!(
             "DELETE FROM {} WHERE {} = $1",
             T::table_name(),
@@ -150,10 +158,7 @@ impl ChangeTracker {
     /// Execute all pending changes in a single transaction.
     /// Returns the total number of affected rows.
     /// Clears the pending list on success.
-    pub(crate) fn flush(
-        &mut self,
-        client: &mut postgres::Client,
-    ) -> OrmResult<u64> {
+    pub(crate) fn flush(&mut self, client: &mut postgres::Client) -> OrmResult<u64> {
         if self.pending.is_empty() {
             return Ok(0);
         }

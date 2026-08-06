@@ -64,26 +64,57 @@ pub trait TypeMapping {
 }
 
 impl TypeMapping for i16 {
-    fn pg_type() -> PgColumnType { PgColumnType::SmallInt }
+    fn pg_type() -> PgColumnType {
+        PgColumnType::SmallInt
+    }
 }
 impl TypeMapping for i32 {
-    fn pg_type() -> PgColumnType { PgColumnType::Integer }
+    fn pg_type() -> PgColumnType {
+        PgColumnType::Integer
+    }
 }
 impl TypeMapping for i64 {
-    fn pg_type() -> PgColumnType { PgColumnType::BigInt }
+    fn pg_type() -> PgColumnType {
+        PgColumnType::BigInt
+    }
 }
 impl TypeMapping for f32 {
-    fn pg_type() -> PgColumnType { PgColumnType::Real }
+    fn pg_type() -> PgColumnType {
+        PgColumnType::Real
+    }
 }
 impl TypeMapping for f64 {
-    fn pg_type() -> PgColumnType { PgColumnType::DoublePrecision }
+    fn pg_type() -> PgColumnType {
+        PgColumnType::DoublePrecision
+    }
 }
 impl TypeMapping for bool {
-    fn pg_type() -> PgColumnType { PgColumnType::Boolean }
+    fn pg_type() -> PgColumnType {
+        PgColumnType::Boolean
+    }
 }
 impl TypeMapping for String {
-    fn pg_type() -> PgColumnType { PgColumnType::Text }
+    fn pg_type() -> PgColumnType {
+        PgColumnType::Text
+    }
 }
 impl TypeMapping for Vec<u8> {
-    fn pg_type() -> PgColumnType { PgColumnType::Bytea }
+    fn pg_type() -> PgColumnType {
+        PgColumnType::Bytea
+    }
+}
+impl TypeMapping for uuid::Uuid {
+    fn pg_type() -> PgColumnType {
+        PgColumnType::Uuid
+    }
+}
+impl TypeMapping for chrono::DateTime<chrono::Utc> {
+    fn pg_type() -> PgColumnType {
+        PgColumnType::TimestampTz
+    }
+}
+impl TypeMapping for chrono::NaiveDateTime {
+    fn pg_type() -> PgColumnType {
+        PgColumnType::Timestamp
+    }
 }

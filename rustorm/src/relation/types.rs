@@ -26,9 +26,10 @@ pub enum RelationType {
 }
 
 /// Cascade behavior for relationship operations.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum CascadeType {
     /// No cascade action
+    #[default]
     None,
     /// Delete related entities when parent is deleted
     Cascade,
@@ -36,12 +37,6 @@ pub enum CascadeType {
     SetNull,
     /// Prevent deletion if related entities exist
     Restrict,
-}
-
-impl Default for CascadeType {
-    fn default() -> Self {
-        CascadeType::None
-    }
 }
 
 /// A parent entity with its related children (one-to-many).

@@ -1,6 +1,6 @@
 use proc_macro::TokenStream;
 use quote::quote;
-use syn::{parse_macro_input, DeriveInput, Data, Fields};
+use syn::{parse_macro_input, Data, DeriveInput, Fields};
 
 /// Derive macro for the `Entity` trait.
 ///
@@ -23,7 +23,18 @@ use syn::{parse_macro_input, DeriveInput, Data, Fields};
 ///     email: String,
 /// }
 /// ```
-#[proc_macro_derive(Entity, attributes(table, primary_key, auto_increment, column, foreign_key, soft_delete, row_version))]
+#[proc_macro_derive(
+    Entity,
+    attributes(
+        table,
+        primary_key,
+        auto_increment,
+        column,
+        foreign_key,
+        soft_delete,
+        row_version
+    )
+)]
 pub fn derive_entity(input: TokenStream) -> TokenStream {
     let input = parse_macro_input!(input as DeriveInput);
     impl_entity(&input)
@@ -230,7 +241,8 @@ fn impl_entity(input: &DeriveInput) -> TokenStream {
 fn parse_table_name(input: &DeriveInput) -> String {
     for attr in &input.attrs {
         if attr.path().is_ident("table") {
-            let lit: syn::LitStr = attr.parse_args()
+            let lit: syn::LitStr = attr
+                .parse_args()
                 .expect("#[table] expects a string: #[table(\"table_name\")]");
             return lit.value();
         }
@@ -242,7 +254,8 @@ fn parse_table_name(input: &DeriveInput) -> String {
 fn parse_column_name(field: &syn::Field) -> String {
     for attr in &field.attrs {
         if attr.path().is_ident("column") {
-            let lit: syn::LitStr = attr.parse_args()
+            let lit: syn::LitStr = attr
+                .parse_args()
                 .expect("#[column] expects a string: #[column(\"col_name\")]");
             return lit.value();
         }
@@ -257,9 +270,9 @@ fn has_attr(attrs: &[syn::Attribute], name: &str) -> bool {
 fn parse_foreign_key(attrs: &[syn::Attribute]) -> Option<(String, String)> {
     for attr in attrs {
         if attr.path().is_ident("foreign_key") {
-            let args: syn::punctuated::Punctuated<syn::LitStr, syn::Token![,]> =
-                attr.parse_args_with(syn::punctuated::Punctuated::parse_terminated)
-                    .expect("#[foreign_key] expects: #[foreign_key(\"table\", \"column\")]");
+            let args: syn::punctuated::Punctuated<syn::LitStr, syn::Token![,]> = attr
+                .parse_args_with(syn::punctuated::Punctuated::parse_terminated)
+                .expect("#[foreign_key] expects: #[foreign_key(\"table\", \"column\")]");
             let args: Vec<String> = args.iter().map(|l| l.value()).collect();
             if args.len() != 2 {
                 panic!("#[foreign_key] requires exactly 2 arguments: referenced_table, referenced_column");
@@ -275,7 +288,10 @@ fn rust_type_to_sql(ty: &syn::Type, is_auto: bool) -> (String, bool) {
     let type_str = quote!(#ty).to_string().replace(' ', "");
 
     // Handle Option<T> → nullable
-    if let Some(inner) = type_str.strip_prefix("Option<").and_then(|s| s.strip_suffix('>')) {
+    if let Some(inner) = type_str
+        .strip_prefix("Option<")
+        .and_then(|s| s.strip_suffix('>'))
+    {
         let (sql, _) = map_base_type(inner, is_auto);
         return (sql, true);
     }
@@ -286,15 +302,39 @@ fn rust_type_to_sql(ty: &syn::Type, is_auto: bool) -> (String, bool) {
 
 fn map_base_type(type_str: &str, is_auto: bool) -> (String, bool) {
     let sql = match type_str {
-        "i16" => if is_auto { "SMALLSERIAL" } else { "SMALLINT" },
-        "i32" => if is_auto { "SERIAL" } else { "INTEGER" },
-        "i64" => if is_auto { "BIGSERIAL" } else { "BIGINT" },
+        "i16" => {
+            if is_auto {
+                "SMALLSERIAL"
+            } else {
+                "SMALLINT"
+            }
+        }
+        "i32" => {
+            if is_auto {
+                "SERIAL"
+            } else {
+                "INTEGER"
+            }
+        }
+        "i64" => {
+            if is_auto {
+                "BIGSERIAL"
+            } else {
+                "BIGINT"
+            }
+        }
         "f32" => "REAL",
         "f64" => "DOUBLE PRECISION",
         "bool" => "BOOLEAN",
         "String" => "TEXT",
         "Vec<u8>" => "BYTEA",
-        _ => "TEXT",  // fallback
+        "Uuid" | "uuid::Uuid" => "UUID",
+        "DateTime<Utc>"
+        | "chrono::DateTime<Utc>"
+        | "DateTime<chrono::Utc>"
+        | "chrono::DateTime<chrono::Utc>" => "TIMESTAMPTZ",
+        "NaiveDateTime" | "chrono::NaiveDateTime" => "TIMESTAMP",
+        _ => "TEXT", // fallback
     };
     (sql.to_string(), false)
 }

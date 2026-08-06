@@ -1,8 +1,8 @@
-use std::collections::VecDeque;
-use std::sync::{Arc, Condvar, Mutex};
-use postgres::{Client, NoTls};
 use crate::config::DbConfig;
 use crate::error::{OrmError, OrmResult};
+use postgres::{Client, NoTls};
+use std::collections::VecDeque;
+use std::sync::{Arc, Condvar, Mutex};
 
 /// A thread-safe connection pool for PostgreSQL connections.
 ///

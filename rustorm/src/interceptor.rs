@@ -50,7 +50,10 @@ pub struct PrintLogger;
 
 impl QueryInterceptor for PrintLogger {
     fn before_query(&self, event: &QueryEvent) -> bool {
-        eprintln!("[SQL] Executing: {} (params: {})", event.sql, event.param_count);
+        eprintln!(
+            "[SQL] Executing: {} (params: {})",
+            event.sql, event.param_count
+        );
         true
     }
 

@@ -1,12 +1,14 @@
 [package]
 name = "rustorm"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 description = "Entity Framework-style ORM for Rust with PostgreSQL"
 license = "MIT"
 authors = ["Your Name <your@email.com>"]
 
 [dependencies]
-postgres = "0.19"
+postgres = { version = "0.19", features = ["with-uuid-1", "with-chrono-0_4"] }
 thiserror = "1.0"
-rustorm-macros = { path = "../rustorm-macros" }
+uuid = { version = "1", features = ["v4"] }
+chrono = "0.4"
+rustorm-macros = { version = "0.2.0", path = "../rustorm-macros" }

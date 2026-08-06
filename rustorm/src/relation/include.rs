@@ -1,10 +1,10 @@
+use postgres::Client;
 use std::collections::HashMap;
 use std::marker::PhantomData;
-use postgres::Client;
 
+use super::types::{Related, WithOne};
 use crate::entity::Entity;
 use crate::error::OrmResult;
-use super::types::{Related, WithOne};
 
 /// Eager-loads a one-to-many relationship.
 ///
@@ -162,10 +162,7 @@ impl<'a, T: Entity, R: Entity> IncludeOne<'a, T, R> {
         }
 
         let fk_col = self.fk_column.as_str();
-        let fk_values: Vec<Option<i32>> = parent_rows
-            .iter()
-            .map(|r| r.get(fk_col))
-            .collect();
+        let fk_values: Vec<Option<i32>> = parent_rows.iter().map(|r| r.get(fk_col)).collect();
 
         let unique_fks: Vec<i32> = {
             let mut seen = std::collections::HashSet::new();

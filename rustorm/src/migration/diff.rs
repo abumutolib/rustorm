@@ -1,15 +1,12 @@
-use super::schema::{ForeignKeyConstraint, TableDef};
 use super::operations::MigrationOp;
+use super::schema::{ForeignKeyConstraint, TableDef};
 
 /// Compare a desired (code) table definition against an actual (database) table definition
 /// and produce the migration operations needed to bring the database in sync.
 ///
 /// If `actual` is `None`, the table doesn't exist yet and a `CreateTable` op is generated.
 /// If `desired` is `None`, the table should be dropped.
-pub fn diff_table(
-    desired: Option<&TableDef>,
-    actual: Option<&TableDef>,
-) -> Vec<MigrationOp> {
+pub fn diff_table(desired: Option<&TableDef>, actual: Option<&TableDef>) -> Vec<MigrationOp> {
     match (desired, actual) {
         // Table doesn't exist → create it
         (Some(desired), None) => {

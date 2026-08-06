@@ -1,11 +1,11 @@
-use std::marker::PhantomData;
-use std::sync::Arc;
-use postgres::Client;
 use crate::entity::Entity;
 use crate::error::{OrmError, OrmResult};
+use crate::interceptor::{self, QueryInterceptor};
 use crate::query::builder::QueryBuilder;
 use crate::relation::include::{IncludeMany, IncludeOne};
-use crate::interceptor::{self, QueryInterceptor};
+use postgres::Client;
+use std::marker::PhantomData;
+use std::sync::Arc;
 
 /// A typed set representing a database table — the primary entry point for CRUD operations.
 ///
@@ -62,9 +62,7 @@ impl<'a, T: Entity> DbSet<'a, T> {
     /// Returns the number of affected rows (1 on success).
     pub fn add(&mut self, entity: &T) -> OrmResult<u64> {
         let columns = T::insert_columns();
-        let placeholders: Vec<String> = (1..=columns.len())
-            .map(|i| format!("${}", i))
-            .collect();
+        let placeholders: Vec<String> = (1..=columns.len()).map(|i| format!("${}", i)).collect();
 
         let sql = format!(
             "INSERT INTO {} ({}) VALUES ({})",
@@ -74,15 +72,17 @@ impl<'a, T: Entity> DbSet<'a, T> {
         );
 
         let params = entity.insert_params();
-        let param_refs: Vec<&(dyn postgres::types::ToSql + Sync)> =
-            params.into_iter().collect();
+        let param_refs: Vec<&(dyn postgres::types::ToSql + Sync)> = params.into_iter().collect();
         interceptor::intercepted_execute(&self.interceptors, self.client, &sql, &param_refs)
     }
 
-    /// Find an entity by its primary key (i32).
+    /// Find an entity by its primary key.
     /// Returns `None` if no row matches.
     /// Respects soft-delete filters — soft-deleted rows are excluded.
-    pub fn find(&mut self, id: i32) -> OrmResult<Option<T>> {
+    pub fn find<K>(&mut self, id: K) -> OrmResult<Option<T>>
+    where
+        K: postgres::types::ToSql + Sync,
+    {
         let sql = format!(
             "SELECT {} FROM {}{}",
             T::columns().join(", "),
@@ -90,9 +90,7 @@ impl<'a, T: Entity> DbSet<'a, T> {
             self.pk_filter_sql()
         );
 
-        let rows = interceptor::intercepted_query(
-            &self.interceptors, self.client, &sql, &[&id],
-        )?;
+        let rows = interceptor::intercepted_query(&self.interceptors, self.client, &sql, &[&id])?;
         Ok(rows.first().map(T::from_row))
     }
 
@@ -106,9 +104,7 @@ impl<'a, T: Entity> DbSet<'a, T> {
             self.filter_sql()
         );
 
-        let rows = interceptor::intercepted_query(
-            &self.interceptors, self.client, &sql, &[],
-        )?;
+        let rows = interceptor::intercepted_query(&self.interceptors, self.client, &sql, &[])?;
         Ok(rows.iter().map(T::from_row).collect())
     }
 
@@ -116,7 +112,10 @@ impl<'a, T: Entity> DbSet<'a, T> {
     ///
     /// If the entity has `#[soft_delete]`, performs an `UPDATE SET is_deleted = true`
     /// instead of a hard `DELETE`. Use `force_remove()` for a real DELETE.
-    pub fn remove(&mut self, id: i32) -> OrmResult<u64> {
+    pub fn remove<K>(&mut self, id: K) -> OrmResult<u64>
+    where
+        K: postgres::types::ToSql + Sync,
+    {
         if let Some(col) = T::soft_delete_column() {
             let sql = format!(
                 "UPDATE {} SET {} = true WHERE {} = $1",
@@ -136,7 +135,10 @@ impl<'a, T: Entity> DbSet<'a, T> {
     }
 
     /// Hard-delete an entity regardless of soft-delete settings.
-    pub fn force_remove(&mut self, id: i32) -> OrmResult<u64> {
+    pub fn force_remove<K>(&mut self, id: K) -> OrmResult<u64>
+    where
+        K: postgres::types::ToSql + Sync,
+    {
         let sql = format!(
             "DELETE FROM {} WHERE {} = $1",
             T::table_name(),
@@ -148,7 +150,10 @@ impl<'a, T: Entity> DbSet<'a, T> {
     /// Restore a soft-deleted entity by setting the soft-delete column to false.
     ///
     /// Returns an error if the entity type does not use soft delete.
-    pub fn restore(&mut self, id: i32) -> OrmResult<u64> {
+    pub fn restore<K>(&mut self, id: K) -> OrmResult<u64>
+    where
+        K: postgres::types::ToSql + Sync,
+    {
         if let Some(col) = T::soft_delete_column() {
             let sql = format!(
                 "UPDATE {} SET {} = false WHERE {} = $1",
@@ -212,9 +217,8 @@ impl<'a, T: Entity> DbSet<'a, T> {
             where_parts.join(" AND ")
         );
 
-        let rows = interceptor::intercepted_execute(
-            &self.interceptors, self.client, &sql, &param_list,
-        )?;
+        let rows =
+            interceptor::intercepted_execute(&self.interceptors, self.client, &sql, &param_list)?;
 
         if rv_col.is_some() && rows == 0 {
             return Err(OrmError::Concurrency(format!(
@@ -247,7 +251,9 @@ impl<'a, T: Entity> DbSet<'a, T> {
     /// Removes the automatic soft-delete filter while keeping other global filters.
     pub fn with_deleted(&mut self) -> QueryBuilder<'_, T> {
         let sd_filter = T::soft_delete_column().map(|c| format!("{} = false", c));
-        let filters: Vec<String> = self.filters.iter()
+        let filters: Vec<String> = self
+            .filters
+            .iter()
             .filter(|f| sd_filter.as_ref() != Some(f))
             .cloned()
             .collect();
@@ -274,9 +280,7 @@ impl<'a, T: Entity> DbSet<'a, T> {
         }
 
         let columns = T::insert_columns();
-        let placeholders: Vec<String> = (1..=columns.len())
-            .map(|i| format!("${}", i))
-            .collect();
+        let placeholders: Vec<String> = (1..=columns.len()).map(|i| format!("${}", i)).collect();
 
         let sql = format!(
             "INSERT INTO {} ({}) VALUES ({})",
@@ -299,7 +303,10 @@ impl<'a, T: Entity> DbSet<'a, T> {
 
     /// Delete multiple entities by their primary keys.
     /// Respects soft-delete — uses UPDATE for soft-delete entities.
-    pub fn remove_range(&mut self, ids: &[i32]) -> OrmResult<u64> {
+    pub fn remove_range<K>(&mut self, ids: &[K]) -> OrmResult<u64>
+    where
+        K: postgres::types::ToSql + Sync,
+    {
         if ids.is_empty() {
             return Ok(0);
         }
@@ -307,7 +314,9 @@ impl<'a, T: Entity> DbSet<'a, T> {
         let sql = if let Some(col) = T::soft_delete_column() {
             format!(
                 "UPDATE {} SET {} = true WHERE {} = $1",
-                T::table_name(), col, T::primary_key()
+                T::table_name(),
+                col,
+                T::primary_key()
             )
         } else {
             format!(
@@ -334,9 +343,7 @@ impl<'a, T: Entity> DbSet<'a, T> {
             T::table_name(),
             self.filter_sql()
         );
-        let rows = interceptor::intercepted_query(
-            &self.interceptors, self.client, &sql, &[],
-        )?;
+        let rows = interceptor::intercepted_query(&self.interceptors, self.client, &sql, &[])?;
         let count: i64 = rows[0].get(0);
         Ok(count)
     }

@@ -1,6 +1,6 @@
+use rustorm::prelude::*;
 use std::sync::Arc;
 use std::time::Duration;
-use rustorm::prelude::*;
 
 #[derive(Debug, Entity)]
 #[table("users")]
@@ -51,8 +51,14 @@ struct Product {
 struct AppSeeder;
 impl DbSeeder for AppSeeder {
     fn seed(ctx: &mut DbContext) -> OrmResult<()> {
-        ctx.set::<User>().add(&User { id: 0, name: "Admin".to_string() })?;
-        ctx.set::<User>().add(&User { id: 0, name: "Guest".to_string() })?;
+        ctx.set::<User>().add(&User {
+            id: 0,
+            name: "Admin".to_string(),
+        })?;
+        ctx.set::<User>().add(&User {
+            id: 0,
+            name: "Guest".to_string(),
+        })?;
         Ok(())
     }
 }
@@ -90,8 +96,16 @@ fn main() -> OrmResult<()> {
     println!("\n=== Soft Delete ===");
 
     // Add articles
-    ctx.set::<Article>().add(&Article { id: 0, title: "Article 1".into(), is_deleted: false })?;
-    ctx.set::<Article>().add(&Article { id: 0, title: "Article 2".into(), is_deleted: false })?;
+    ctx.set::<Article>().add(&Article {
+        id: 0,
+        title: "Article 1".into(),
+        is_deleted: false,
+    })?;
+    ctx.set::<Article>().add(&Article {
+        id: 0,
+        title: "Article 2".into(),
+        is_deleted: false,
+    })?;
 
     // Soft-delete Article 1 (sets is_deleted = true, NOT a real DELETE)
     let articles_before: Vec<Article> = ctx.set::<Article>().all()?;
@@ -103,7 +117,10 @@ fn main() -> OrmResult<()> {
     }
 
     let articles_after: Vec<Article> = ctx.set::<Article>().all()?;
-    println!("  Articles after soft-delete (filtered): {}", articles_after.len());
+    println!(
+        "  Articles after soft-delete (filtered): {}",
+        articles_after.len()
+    );
 
     // Query including soft-deleted rows
     let all_articles = ctx.set::<Article>().with_deleted().to_list()?;
@@ -119,7 +136,10 @@ fn main() -> OrmResult<()> {
     println!("\n=== Optimistic Concurrency ===");
 
     ctx.set::<Product>().add(&Product {
-        id: 0, name: "Widget".into(), price: 9.99, version: 0,
+        id: 0,
+        name: "Widget".into(),
+        price: 9.99,
+        version: 0,
     })?;
 
     let products = ctx.set::<Product>().all()?;
@@ -176,8 +196,12 @@ fn main() -> OrmResult<()> {
         "Server=localhost;Port=5432;Database=RustTestDb;Username=postgres;Password=StarLab0101",
     )?;
     let pool = ConnectionPool::new(config, 5)?;
-    println!("  Pool created: max={}, total={}, idle={}",
-        pool.max_size(), pool.total_count(), pool.idle_count());
+    println!(
+        "  Pool created: max={}, total={}, idle={}",
+        pool.max_size(),
+        pool.total_count(),
+        pool.idle_count()
+    );
 
     {
         let mut conn = pool.get()?;
@@ -191,16 +215,28 @@ fn main() -> OrmResult<()> {
     // ─── Unit of Work with Concurrency ──────────────────
     println!("\n=== Unit of Work ===");
     ctx.clear_interceptors(); // quiet mode
-    ctx.add(&User { id: 0, name: "UoW_Alice".to_string() });
-    ctx.add(&User { id: 0, name: "UoW_Bob".to_string() });
+    ctx.add(&User {
+        id: 0,
+        name: "UoW_Alice".to_string(),
+    });
+    ctx.add(&User {
+        id: 0,
+        name: "UoW_Bob".to_string(),
+    });
     println!("  {}", ctx.change_summary());
     let affected = ctx.save_changes()?;
     println!("  Saved! Rows affected: {}", affected);
 
     // ─── Schema Inspection ──────────────────────────────
     println!("\n=== Schema Inspection ===");
-    println!("  Article (soft_delete): column={:?}", Article::soft_delete_column());
-    println!("  Product (row_version): column={:?}", Product::row_version_column());
+    println!(
+        "  Article (soft_delete): column={:?}",
+        Article::soft_delete_column()
+    );
+    println!(
+        "  Product (row_version): column={:?}",
+        Product::row_version_column()
+    );
 
     Ok(())
 }

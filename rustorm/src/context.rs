@@ -1,15 +1,15 @@
+use crate::config::DbConfig;
+use crate::dbset::DbSet;
+use crate::entity::Entity;
+use crate::error::OrmResult;
+use crate::interceptor::QueryInterceptor;
+use crate::migration::migrator::{MigrationResult, Migrator};
+use crate::migration::schema::TableDef;
+use crate::seed::DbSeeder;
+use crate::tracking::tracker::ChangeTracker;
+use postgres::{Client, NoTls};
 use std::collections::HashMap;
 use std::sync::Arc;
-use postgres::{Client, NoTls};
-use crate::entity::Entity;
-use crate::dbset::DbSet;
-use crate::config::DbConfig;
-use crate::error::OrmResult;
-use crate::tracking::tracker::ChangeTracker;
-use crate::migration::schema::TableDef;
-use crate::migration::migrator::{Migrator, MigrationResult};
-use crate::interceptor::QueryInterceptor;
-use crate::seed::DbSeeder;
 
 /// The central context for database operations — inspired by EF's `DbContext`.
 ///
@@ -98,7 +98,8 @@ impl DbContext {
     /// Operations on `DbSet` execute **immediately** against the database.
     /// Global filters and soft-delete filters are automatically applied.
     pub fn set<T: Entity>(&mut self) -> DbSet<'_, T> {
-        let mut filters = self.global_filters
+        let mut filters = self
+            .global_filters
             .get(T::table_name())
             .cloned()
             .unwrap_or_default();
@@ -130,8 +131,12 @@ impl DbContext {
     }
 
     /// Queue a DELETE by primary key. Executes on `save_changes()`.
-    pub fn remove<T: Entity>(&mut self, id: i32) {
-        self.tracker.track_deleted_by_id::<T>(id);
+    pub fn remove<T, K>(&mut self, id: K)
+    where
+        T: Entity,
+        K: postgres::types::ToSql + Sync + Send + 'static,
+    {
+        self.tracker.track_deleted_by_id::<T, K>(id);
     }
 
     /// Flush all pending changes to the database in a **single transaction**.

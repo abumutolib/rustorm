@@ -29,10 +29,7 @@ pub enum MigrationOp {
         fk: ForeignKeyConstraint,
     },
     /// Drop a foreign key constraint
-    DropForeignKey {
-        table_name: String,
-        column: String,
-    },
+    DropForeignKey { table_name: String, column: String },
     /// Execute arbitrary SQL
     RawSql(String),
 }
@@ -82,15 +79,16 @@ impl MigrationOp {
             MigrationOp::AddForeignKey { table_name, fk } => {
                 format!(
                     "ALTER TABLE {} ADD CONSTRAINT fk_{}_{} FOREIGN KEY ({}) REFERENCES {} ({})",
-                    table_name, table_name, fk.column, fk.column,
-                    fk.referenced_table, fk.referenced_column
+                    table_name,
+                    table_name,
+                    fk.column,
+                    fk.column,
+                    fk.referenced_table,
+                    fk.referenced_column
                 )
             }
 
-            MigrationOp::DropForeignKey {
-                table_name,
-                column,
-            } => {
+            MigrationOp::DropForeignKey { table_name, column } => {
                 format!(
                     "ALTER TABLE {} DROP CONSTRAINT IF EXISTS fk_{}_{}",
                     table_name, table_name, column
@@ -110,14 +108,29 @@ impl std::fmt::Display for MigrationOp {
             MigrationOp::AddColumn { table_name, column } => {
                 write!(f, "AddColumn({}.{})", table_name, column.name)
             }
-            MigrationOp::DropColumn { table_name, column_name } => {
+            MigrationOp::DropColumn {
+                table_name,
+                column_name,
+            } => {
                 write!(f, "DropColumn({}.{})", table_name, column_name)
             }
-            MigrationOp::AlterColumnType { table_name, column_name, new_type } => {
-                write!(f, "AlterColumnType({}.{} → {})", table_name, column_name, new_type)
+            MigrationOp::AlterColumnType {
+                table_name,
+                column_name,
+                new_type,
+            } => {
+                write!(
+                    f,
+                    "AlterColumnType({}.{} → {})",
+                    table_name, column_name, new_type
+                )
             }
             MigrationOp::AddForeignKey { table_name, fk } => {
-                write!(f, "AddForeignKey({}.{} → {}.{})", table_name, fk.column, fk.referenced_table, fk.referenced_column)
+                write!(
+                    f,
+                    "AddForeignKey({}.{} → {}.{})",
+                    table_name, fk.column, fk.referenced_table, fk.referenced_column
+                )
             }
             MigrationOp::DropForeignKey { table_name, column } => {
                 write!(f, "DropForeignKey({}.{})", table_name, column)

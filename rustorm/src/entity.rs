@@ -1,7 +1,7 @@
+use crate::migration::schema::TableDef;
+use crate::relation::types::ForeignKeyDef;
 use postgres::types::ToSql;
 use postgres::Row;
-use crate::relation::types::ForeignKeyDef;
-use crate::migration::schema::TableDef;
 
 /// Core trait for mapping Rust structs to database tables.
 ///

@@ -1,7 +1,7 @@
-use crate::error::OrmResult;
+use super::diff;
 use super::operations::MigrationOp;
 use super::schema::TableDef;
-use super::diff;
+use crate::error::OrmResult;
 
 /// Manages migration execution with a history tracking table.
 ///
@@ -42,10 +42,9 @@ impl<'a> Migrator<'a> {
     /// List all applied migrations.
     pub fn applied_migrations(&mut self) -> OrmResult<Vec<String>> {
         self.ensure_history_table()?;
-        let rows = self.client.query(
-            "SELECT name FROM __rustorm_migrations ORDER BY id",
-            &[],
-        )?;
+        let rows = self
+            .client
+            .query("SELECT name FROM __rustorm_migrations ORDER BY id", &[])?;
         Ok(rows.iter().map(|r| r.get(0)).collect())
     }
 
@@ -53,11 +52,7 @@ impl<'a> Migrator<'a> {
     ///
     /// If the migration was already applied, returns `Ok(0)`.
     /// Records the migration name in `__rustorm_migrations` on success.
-    pub fn apply(
-        &mut self,
-        name: &str,
-        ops: &[MigrationOp],
-    ) -> OrmResult<u64> {
+    pub fn apply(&mut self, name: &str, ops: &[MigrationOp]) -> OrmResult<u64> {
         self.ensure_history_table()?;
 
         if self.is_applied(name)? {
@@ -85,10 +80,7 @@ impl<'a> Migrator<'a> {
     /// and apply all necessary changes in a single transaction.
     ///
     /// The migration is recorded as `auto_<timestamp>`.
-    pub fn auto_migrate(
-        &mut self,
-        desired_tables: &[TableDef],
-    ) -> OrmResult<MigrationResult> {
+    pub fn auto_migrate(&mut self, desired_tables: &[TableDef]) -> OrmResult<MigrationResult> {
         self.ensure_history_table()?;
 
         let ops = diff::diff_all(desired_tables, self.client)?;
@@ -127,10 +119,7 @@ impl<'a> Migrator<'a> {
 
     /// Generate the SQL that *would* be executed by `auto_migrate`,
     /// without actually applying it. Useful for review or dry-run.
-    pub fn preview_migration(
-        &mut self,
-        desired_tables: &[TableDef],
-    ) -> OrmResult<MigrationResult> {
+    pub fn preview_migration(&mut self, desired_tables: &[TableDef]) -> OrmResult<MigrationResult> {
         let ops = diff::diff_all(desired_tables, self.client)?;
 
         let sql_stmts: Vec<String> = ops.iter().map(|op| op.to_sql()).collect();
@@ -145,10 +134,7 @@ impl<'a> Migrator<'a> {
 
     /// Create all tables from scratch (ignores existing).
     /// Uses `CREATE TABLE IF NOT EXISTS`.
-    pub fn ensure_tables(
-        &mut self,
-        desired_tables: &[TableDef],
-    ) -> OrmResult<u64> {
+    pub fn ensure_tables(&mut self, desired_tables: &[TableDef]) -> OrmResult<u64> {
         let mut total = 0u64;
         let mut tx = self.client.transaction()?;
 
@@ -162,10 +148,7 @@ impl<'a> Migrator<'a> {
     }
 
     /// Drop all specified tables.
-    pub fn drop_tables(
-        &mut self,
-        table_names: &[&str],
-    ) -> OrmResult<u64> {
+    pub fn drop_tables(&mut self, table_names: &[&str]) -> OrmResult<u64> {
         let mut total = 0u64;
         let mut tx = self.client.transaction()?;
 
@@ -202,7 +185,11 @@ impl std::fmt::Display for MigrationResult {
         if self.is_up_to_date() {
             write!(f, "Database is up to date. No migrations needed.")
         } else {
-            writeln!(f, "Migration applied ({} operations):", self.operations.len())?;
+            writeln!(
+                f,
+                "Migration applied ({} operations):",
+                self.operations.len()
+            )?;
             for op in &self.operations {
                 writeln!(f, "  • {}", op)?;
             }

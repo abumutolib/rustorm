@@ -1,14 +1,21 @@
+use postgres::types::ToSql;
+use postgres::Client;
 use std::collections::HashMap;
 use std::marker::PhantomData;
 use std::sync::Arc;
-use postgres::Client;
-use postgres::types::ToSql;
 
 use crate::entity::Entity;
 use crate::error::OrmResult;
+use crate::interceptor::{self, QueryInterceptor};
 use crate::query::filter::{WhereClause, WhereGroup};
 use crate::relation::types::{Related, WithOne};
-use crate::interceptor::{self, QueryInterceptor};
+
+type QueryExecutionParts<'a> = (
+    String,
+    Vec<Box<dyn ToSql + Sync + Send>>,
+    Vec<Arc<dyn QueryInterceptor>>,
+    &'a mut Client,
+);
 
 /// Sort direction for ORDER BY clauses.
 #[derive(Clone)]
@@ -63,11 +70,7 @@ impl<'a, T: Entity> QueryBuilder<'a, T> {
     // ─── WHERE Filters ───────────────────────────────────────────
 
     /// WHERE column = value
-    pub fn where_eq<V: ToSql + Sync + Send + 'static>(
-        mut self,
-        column: &str,
-        value: V,
-    ) -> Self {
+    pub fn where_eq<V: ToSql + Sync + Send + 'static>(mut self, column: &str, value: V) -> Self {
         self.where_groups.push(WhereGroup::Clause(WhereClause {
             sql: format!("{} = {{}}", column),
             value: Box::new(value),
@@ -76,11 +79,7 @@ impl<'a, T: Entity> QueryBuilder<'a, T> {
     }
 
     /// WHERE column != value
-    pub fn where_neq<V: ToSql + Sync + Send + 'static>(
-        mut self,
-        column: &str,
-        value: V,
-    ) -> Self {
+    pub fn where_neq<V: ToSql + Sync + Send + 'static>(mut self, column: &str, value: V) -> Self {
         self.where_groups.push(WhereGroup::Clause(WhereClause {
             sql: format!("{} != {{}}", column),
             value: Box::new(value),
@@ -89,11 +88,7 @@ impl<'a, T: Entity> QueryBuilder<'a, T> {
     }
 
     /// WHERE column > value
-    pub fn where_gt<V: ToSql + Sync + Send + 'static>(
-        mut self,
-        column: &str,
-        value: V,
-    ) -> Self {
+    pub fn where_gt<V: ToSql + Sync + Send + 'static>(mut self, column: &str, value: V) -> Self {
         self.where_groups.push(WhereGroup::Clause(WhereClause {
             sql: format!("{} > {{}}", column),
             value: Box::new(value),
@@ -102,11 +97,7 @@ impl<'a, T: Entity> QueryBuilder<'a, T> {
     }
 
     /// WHERE column >= value
-    pub fn where_gte<V: ToSql + Sync + Send + 'static>(
-        mut self,
-        column: &str,
-        value: V,
-    ) -> Self {
+    pub fn where_gte<V: ToSql + Sync + Send + 'static>(mut self, column: &str, value: V) -> Self {
         self.where_groups.push(WhereGroup::Clause(WhereClause {
             sql: format!("{} >= {{}}", column),
             value: Box::new(value),
@@ -115,11 +106,7 @@ impl<'a, T: Entity> QueryBuilder<'a, T> {
     }
 
     /// WHERE column < value
-    pub fn where_lt<V: ToSql + Sync + Send + 'static>(
-        mut self,
-        column: &str,
-        value: V,
-    ) -> Self {
+    pub fn where_lt<V: ToSql + Sync + Send + 'static>(mut self, column: &str, value: V) -> Self {
         self.where_groups.push(WhereGroup::Clause(WhereClause {
             sql: format!("{} < {{}}", column),
             value: Box::new(value),
@@ -128,11 +115,7 @@ impl<'a, T: Entity> QueryBuilder<'a, T> {
     }
 
     /// WHERE column <= value
-    pub fn where_lte<V: ToSql + Sync + Send + 'static>(
-        mut self,
-        column: &str,
-        value: V,
-    ) -> Self {
+    pub fn where_lte<V: ToSql + Sync + Send + 'static>(mut self, column: &str, value: V) -> Self {
         self.where_groups.push(WhereGroup::Clause(WhereClause {
             sql: format!("{} <= {{}}", column),
             value: Box::new(value),
@@ -209,7 +192,11 @@ impl<'a, T: Entity> QueryBuilder<'a, T> {
         let or_builder = f(OrBuilder::new());
         if !or_builder.clauses.is_empty() {
             self.where_groups.push(WhereGroup::Or(
-                or_builder.clauses.into_iter().map(WhereGroup::Clause).collect(),
+                or_builder
+                    .clauses
+                    .into_iter()
+                    .map(WhereGroup::Clause)
+                    .collect(),
             ));
         }
         self
@@ -219,13 +206,15 @@ impl<'a, T: Entity> QueryBuilder<'a, T> {
 
     /// ORDER BY column ASC
     pub fn order_by(mut self, column: &str) -> Self {
-        self.order_clauses.push((column.to_string(), SortOrder::Asc));
+        self.order_clauses
+            .push((column.to_string(), SortOrder::Asc));
         self
     }
 
     /// ORDER BY column DESC
     pub fn order_by_desc(mut self, column: &str) -> Self {
-        self.order_clauses.push((column.to_string(), SortOrder::Desc));
+        self.order_clauses
+            .push((column.to_string(), SortOrder::Desc));
         self
     }
 
@@ -255,8 +244,10 @@ impl<'a, T: Entity> QueryBuilder<'a, T> {
     /// Execute the query and return all matching entities.
     pub fn to_list(self) -> OrmResult<Vec<T>> {
         let (sql, param_boxes, interceptors, client) = self.into_select_parts();
-        let param_refs: Vec<&(dyn ToSql + Sync)> =
-            param_boxes.iter().map(|p| p.as_ref() as &(dyn ToSql + Sync)).collect();
+        let param_refs: Vec<&(dyn ToSql + Sync)> = param_boxes
+            .iter()
+            .map(|p| p.as_ref() as &(dyn ToSql + Sync))
+            .collect();
         let rows = interceptor::intercepted_query(&interceptors, client, &sql, &param_refs)?;
         Ok(rows.iter().map(T::from_row).collect())
     }
@@ -276,13 +267,16 @@ impl<'a, T: Entity> QueryBuilder<'a, T> {
     pub fn single(self) -> OrmResult<T> {
         let results = self.to_list()?;
         match results.len() {
-            0 => Err(crate::error::OrmError::NotFound(
-                format!("No matching {} found", T::table_name()),
-            )),
+            0 => Err(crate::error::OrmError::NotFound(format!(
+                "No matching {} found",
+                T::table_name()
+            ))),
             1 => Ok(results.into_iter().next().unwrap()),
-            n => Err(crate::error::OrmError::Validation(
-                format!("Expected 1 result from {}, got {}", T::table_name(), n),
-            )),
+            n => Err(crate::error::OrmError::Validation(format!(
+                "Expected 1 result from {}, got {}",
+                T::table_name(),
+                n
+            ))),
         }
     }
 
@@ -295,8 +289,10 @@ impl<'a, T: Entity> QueryBuilder<'a, T> {
     /// Count matching rows.
     pub fn count(self) -> OrmResult<i64> {
         let (sql, param_boxes, interceptors, client) = self.into_aggregate_parts("COUNT(*)");
-        let param_refs: Vec<&(dyn ToSql + Sync)> =
-            param_boxes.iter().map(|p| p.as_ref() as &(dyn ToSql + Sync)).collect();
+        let param_refs: Vec<&(dyn ToSql + Sync)> = param_boxes
+            .iter()
+            .map(|p| p.as_ref() as &(dyn ToSql + Sync))
+            .collect();
         let rows = interceptor::intercepted_query(&interceptors, client, &sql, &param_refs)?;
         Ok(rows[0].get(0))
     }
@@ -305,8 +301,10 @@ impl<'a, T: Entity> QueryBuilder<'a, T> {
     pub fn sum(self, column: &str) -> OrmResult<Option<f64>> {
         let expr = format!("SUM({}::float8)", column);
         let (sql, param_boxes, interceptors, client) = self.into_aggregate_parts(&expr);
-        let param_refs: Vec<&(dyn ToSql + Sync)> =
-            param_boxes.iter().map(|p| p.as_ref() as &(dyn ToSql + Sync)).collect();
+        let param_refs: Vec<&(dyn ToSql + Sync)> = param_boxes
+            .iter()
+            .map(|p| p.as_ref() as &(dyn ToSql + Sync))
+            .collect();
         let rows = interceptor::intercepted_query(&interceptors, client, &sql, &param_refs)?;
         Ok(rows[0].get(0))
     }
@@ -315,8 +313,10 @@ impl<'a, T: Entity> QueryBuilder<'a, T> {
     pub fn avg(self, column: &str) -> OrmResult<Option<f64>> {
         let expr = format!("AVG({}::float8)", column);
         let (sql, param_boxes, interceptors, client) = self.into_aggregate_parts(&expr);
-        let param_refs: Vec<&(dyn ToSql + Sync)> =
-            param_boxes.iter().map(|p| p.as_ref() as &(dyn ToSql + Sync)).collect();
+        let param_refs: Vec<&(dyn ToSql + Sync)> = param_boxes
+            .iter()
+            .map(|p| p.as_ref() as &(dyn ToSql + Sync))
+            .collect();
         let rows = interceptor::intercepted_query(&interceptors, client, &sql, &param_refs)?;
         Ok(rows[0].get(0))
     }
@@ -325,8 +325,10 @@ impl<'a, T: Entity> QueryBuilder<'a, T> {
     pub fn min(self, column: &str) -> OrmResult<Option<f64>> {
         let expr = format!("MIN({}::float8)", column);
         let (sql, param_boxes, interceptors, client) = self.into_aggregate_parts(&expr);
-        let param_refs: Vec<&(dyn ToSql + Sync)> =
-            param_boxes.iter().map(|p| p.as_ref() as &(dyn ToSql + Sync)).collect();
+        let param_refs: Vec<&(dyn ToSql + Sync)> = param_boxes
+            .iter()
+            .map(|p| p.as_ref() as &(dyn ToSql + Sync))
+            .collect();
         let rows = interceptor::intercepted_query(&interceptors, client, &sql, &param_refs)?;
         Ok(rows[0].get(0))
     }
@@ -335,8 +337,10 @@ impl<'a, T: Entity> QueryBuilder<'a, T> {
     pub fn max(self, column: &str) -> OrmResult<Option<f64>> {
         let expr = format!("MAX({}::float8)", column);
         let (sql, param_boxes, interceptors, client) = self.into_aggregate_parts(&expr);
-        let param_refs: Vec<&(dyn ToSql + Sync)> =
-            param_boxes.iter().map(|p| p.as_ref() as &(dyn ToSql + Sync)).collect();
+        let param_refs: Vec<&(dyn ToSql + Sync)> = param_boxes
+            .iter()
+            .map(|p| p.as_ref() as &(dyn ToSql + Sync))
+            .collect();
         let rows = interceptor::intercepted_query(&interceptors, client, &sql, &param_refs)?;
         Ok(rows[0].get(0))
     }
@@ -355,8 +359,10 @@ impl<'a, T: Entity> QueryBuilder<'a, T> {
     /// ```
     pub fn include_many<R: Entity>(self, fk_column: &str) -> OrmResult<Vec<Related<T, R>>> {
         let (sql, param_boxes, interceptors, client) = self.into_select_parts();
-        let param_refs: Vec<&(dyn ToSql + Sync)> =
-            param_boxes.iter().map(|p| p.as_ref() as &(dyn ToSql + Sync)).collect();
+        let param_refs: Vec<&(dyn ToSql + Sync)> = param_boxes
+            .iter()
+            .map(|p| p.as_ref() as &(dyn ToSql + Sync))
+            .collect();
         let parent_rows = interceptor::intercepted_query(&interceptors, client, &sql, &param_refs)?;
         if parent_rows.is_empty() {
             return Ok(Vec::new());
@@ -403,17 +409,16 @@ impl<'a, T: Entity> QueryBuilder<'a, T> {
     /// ```
     pub fn include_one<R: Entity>(self, fk_column: &str) -> OrmResult<Vec<WithOne<T, R>>> {
         let (sql, param_boxes, interceptors, client) = self.into_select_parts();
-        let param_refs: Vec<&(dyn ToSql + Sync)> =
-            param_boxes.iter().map(|p| p.as_ref() as &(dyn ToSql + Sync)).collect();
+        let param_refs: Vec<&(dyn ToSql + Sync)> = param_boxes
+            .iter()
+            .map(|p| p.as_ref() as &(dyn ToSql + Sync))
+            .collect();
         let parent_rows = interceptor::intercepted_query(&interceptors, client, &sql, &param_refs)?;
         if parent_rows.is_empty() {
             return Ok(Vec::new());
         }
 
-        let fk_values: Vec<Option<i32>> = parent_rows
-            .iter()
-            .map(|r| r.get(fk_column))
-            .collect();
+        let fk_values: Vec<Option<i32>> = parent_rows.iter().map(|r| r.get(fk_column)).collect();
 
         let unique_fks: Vec<i32> = {
             let mut seen = std::collections::HashSet::new();
@@ -523,10 +528,9 @@ impl<'a, T: Entity> QueryBuilder<'a, T> {
     }
 
     /// Consume self, build a SELECT query, and return (sql, owned_params, interceptors, client).
-    fn into_select_parts(
-        self,
-    ) -> (String, Vec<Box<dyn ToSql + Sync + Send>>, Vec<Arc<dyn QueryInterceptor>>, &'a mut Client) {
-        let (where_sql, owned_params) = Self::build_where_owned(self.where_groups, &self.raw_filters);
+    fn into_select_parts(self) -> QueryExecutionParts<'a> {
+        let (where_sql, owned_params) =
+            Self::build_where_owned(self.where_groups, &self.raw_filters);
         let order_sql = Self::build_order_sql(&self.order_clauses);
         let limit_offset_sql = Self::build_limit_offset_sql(self.limit_val, self.offset_val);
 
@@ -543,11 +547,9 @@ impl<'a, T: Entity> QueryBuilder<'a, T> {
     }
 
     /// Consume self, build an aggregate query, and return (sql, owned_params, interceptors, client).
-    fn into_aggregate_parts(
-        self,
-        aggregate_expr: &str,
-    ) -> (String, Vec<Box<dyn ToSql + Sync + Send>>, Vec<Arc<dyn QueryInterceptor>>, &'a mut Client) {
-        let (where_sql, owned_params) = Self::build_where_owned(self.where_groups, &self.raw_filters);
+    fn into_aggregate_parts(self, aggregate_expr: &str) -> QueryExecutionParts<'a> {
+        let (where_sql, owned_params) =
+            Self::build_where_owned(self.where_groups, &self.raw_filters);
 
         let sql = format!(
             "SELECT {} FROM {}{}",
@@ -609,14 +611,12 @@ pub struct OrBuilder {
 
 impl OrBuilder {
     fn new() -> Self {
-        OrBuilder { clauses: Vec::new() }
+        OrBuilder {
+            clauses: Vec::new(),
+        }
     }
 
-    pub fn where_eq<V: ToSql + Sync + Send + 'static>(
-        mut self,
-        column: &str,
-        value: V,
-    ) -> Self {
+    pub fn where_eq<V: ToSql + Sync + Send + 'static>(mut self, column: &str, value: V) -> Self {
         self.clauses.push(WhereClause {
             sql: format!("{} = {{}}", column),
             value: Box::new(value),
@@ -624,11 +624,7 @@ impl OrBuilder {
         self
     }
 
-    pub fn where_neq<V: ToSql + Sync + Send + 'static>(
-        mut self,
-        column: &str,
-        value: V,
-    ) -> Self {
+    pub fn where_neq<V: ToSql + Sync + Send + 'static>(mut self, column: &str, value: V) -> Self {
         self.clauses.push(WhereClause {
             sql: format!("{} != {{}}", column),
             value: Box::new(value),
@@ -636,11 +632,7 @@ impl OrBuilder {
         self
     }
 
-    pub fn where_gt<V: ToSql + Sync + Send + 'static>(
-        mut self,
-        column: &str,
-        value: V,
-    ) -> Self {
+    pub fn where_gt<V: ToSql + Sync + Send + 'static>(mut self, column: &str, value: V) -> Self {
         self.clauses.push(WhereClause {
             sql: format!("{} > {{}}", column),
             value: Box::new(value),
@@ -648,11 +640,7 @@ impl OrBuilder {
         self
     }
 
-    pub fn where_gte<V: ToSql + Sync + Send + 'static>(
-        mut self,
-        column: &str,
-        value: V,
-    ) -> Self {
+    pub fn where_gte<V: ToSql + Sync + Send + 'static>(mut self, column: &str, value: V) -> Self {
         self.clauses.push(WhereClause {
             sql: format!("{} >= {{}}", column),
             value: Box::new(value),
@@ -660,11 +648,7 @@ impl OrBuilder {
         self
     }
 
-    pub fn where_lt<V: ToSql + Sync + Send + 'static>(
-        mut self,
-        column: &str,
-        value: V,
-    ) -> Self {
+    pub fn where_lt<V: ToSql + Sync + Send + 'static>(mut self, column: &str, value: V) -> Self {
         self.clauses.push(WhereClause {
             sql: format!("{} < {{}}", column),
             value: Box::new(value),
@@ -672,11 +656,7 @@ impl OrBuilder {
         self
     }
 
-    pub fn where_lte<V: ToSql + Sync + Send + 'static>(
-        mut self,
-        column: &str,
-        value: V,
-    ) -> Self {
+    pub fn where_lte<V: ToSql + Sync + Send + 'static>(mut self, column: &str, value: V) -> Self {
         self.clauses.push(WhereClause {
             sql: format!("{} <= {{}}", column),
             value: Box::new(value),

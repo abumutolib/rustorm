@@ -78,7 +78,11 @@ impl TableDef {
             ));
         }
 
-        format!("CREATE TABLE IF NOT EXISTS {} (\n  {}\n)", self.name, parts.join(",\n  "))
+        format!(
+            "CREATE TABLE IF NOT EXISTS {} (\n  {}\n)",
+            self.name,
+            parts.join(",\n  ")
+        )
     }
 
     /// Generate the DROP TABLE SQL.

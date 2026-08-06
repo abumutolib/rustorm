@@ -39,20 +39,32 @@ fn main() -> OrmResult<()> {
     }
 
     // Insert single
-    let new_user = User { id: 0, name: "Test User".to_string() };
+    let new_user = User {
+        id: 0,
+        name: "Test User".to_string(),
+    };
     ctx.set::<User>().add(&new_user)?;
     println!("Inserted new user");
 
     // Insert batch
     let batch = vec![
-        User { id: 0, name: "Batch User 1".to_string() },
-        User { id: 0, name: "Batch User 2".to_string() },
+        User {
+            id: 0,
+            name: "Batch User 1".to_string(),
+        },
+        User {
+            id: 0,
+            name: "Batch User 2".to_string(),
+        },
     ];
     let inserted = ctx.set::<User>().add_range(&batch)?;
     println!("Batch inserted {} users", inserted);
 
     // Update
-    let user = User { id: 1, name: "Updated Name".to_string() };
+    let user = User {
+        id: 1,
+        name: "Updated Name".to_string(),
+    };
     ctx.set::<User>().update(&user)?;
     println!("Updated user");
 
@@ -67,7 +79,9 @@ fn main() -> OrmResult<()> {
     // ─── Query Builder (LINQ-like) ───────────────
 
     // Filtered query with ordering and pagination
-    let page = ctx.set::<User>().query()
+    let page = ctx
+        .set::<User>()
+        .query()
         .where_like("name", "%User%".to_string())
         .order_by("name")
         .paginate(1, 5)
@@ -75,24 +89,26 @@ fn main() -> OrmResult<()> {
     println!("Page 1 of users matching '%User%': {:?}", page);
 
     // First match
-    let first = ctx.set::<User>().query()
+    let first = ctx
+        .set::<User>()
+        .query()
         .where_eq("name", "Test User".to_string())
         .first()?;
     println!("First 'Test User': {:?}", first);
 
     // OR conditions
-    let or_result = ctx.set::<User>().query()
-        .or(|q| q
-            .where_eq("name", "Alice".to_string())
-            .where_eq("name", "Bob".to_string())
-        )
+    let or_result = ctx
+        .set::<User>()
+        .query()
+        .or(|q| {
+            q.where_eq("name", "Alice".to_string())
+                .where_eq("name", "Bob".to_string())
+        })
         .to_list()?;
     println!("Alice or Bob: {:?}", or_result);
 
     // Check existence
-    let exists = ctx.set::<User>().query()
-        .where_eq("id", 1)
-        .any()?;
+    let exists = ctx.set::<User>().query().where_eq("id", 1).any()?;
     println!("User 1 exists: {}", exists);
 
     // Aggregations
@@ -136,7 +152,9 @@ fn main() -> OrmResult<()> {
     }
 
     // Include with filters via QueryBuilder
-    match ctx.set::<User>().query()
+    match ctx
+        .set::<User>()
+        .query()
         .where_like("name", "%Alice%".to_string())
         .include_many::<Post>("user_id")
     {
@@ -151,7 +169,10 @@ fn main() -> OrmResult<()> {
     // FK metadata
     println!("\nFK Metadata:");
     for fk in Post::foreign_keys() {
-        println!("  Post.{} → {}.{}", fk.column, fk.referenced_table, fk.referenced_column);
+        println!(
+            "  Post.{} → {}.{}",
+            fk.column, fk.referenced_table, fk.referenced_column
+        );
     }
 
     Ok(())
