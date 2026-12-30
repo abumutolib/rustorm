@@ -1,10 +1,11 @@
-# Slow checks: once a week, before a release, or by hand (Actions > Extended > Run workflow).
+# Slow checks: once a week, for every release tag, or by hand (Actions > Extended > Run workflow).
 name: Extended
 
 on:
   schedule:
     - cron: "17 3 * * 1"
   workflow_dispatch:
+  workflow_call: # release.yml
 
 permissions:
   contents: read

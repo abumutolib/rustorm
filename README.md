@@ -20,10 +20,11 @@ Every Rust block below is compiled as a test. Complete programs are in
 ```toml
 [dependencies]
 # A service: native async, `time`, verified TLS. No blocking driver and no chrono.
-rustorm = { git = "https://github.com/abumutolib/rustorm", rev = "<commit>", default-features = false, features = ["async", "time", "tls-rustls", "tracing"] }
+rustorm = { git = "https://github.com/abumutolib/rustorm", tag = "v0.3.0", default-features = false, features = ["async", "time", "tls-rustls", "tracing"] }
 ```
 
-Rustorm is not on crates.io. The package named `rustorm` there is a different project.
+Stable versions are the `v*` tags on the
+[releases page](https://github.com/abumutolib/rustorm/releases). Rustorm is not on crates.io. The package named `rustorm` there is a different project.
 
 | Feature | Default | Adds |
 |---|---|---|
