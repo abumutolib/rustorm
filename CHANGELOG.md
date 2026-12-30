@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.3.0 (unreleased)
+## 0.3.0 (2026-12-30)
 
 See [the upgrade guide](docs/migration-guides/0.2-to-0.3.md) for everything that may need changes.
 
