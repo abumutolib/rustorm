@@ -1,0 +1,5 @@
+error: an #[auto_increment] column already has a default
+ --> tests/ui/fail_sql_default.rs:6:19
+  |
+6 |     #[sql_default("1")]
+  |                   ^^^

@@ -1,0 +1,34 @@
+# Slow checks: once a week, before a release, or by hand (Actions > Extended > Run workflow).
+name: Extended
+
+on:
+  schedule:
+    - cron: "17 3 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  soak:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with: { persist-credentials: false }
+      - run: sh scripts/test-linux.sh soak
+        env: { RUSTORM_SOAK: extended }
+
+  postgres:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        major: ["14", "15", "17", "18"]
+    name: postgres ${{ matrix.major }}
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with: { persist-credentials: false }
+      - run: sh scripts/test-linux.sh integration
+        env: { PG_MAJOR: "${{ matrix.major }}" }

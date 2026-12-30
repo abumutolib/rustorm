@@ -1,350 +1,263 @@
+use crate::driver::{DefaultClient, Driver, OwnedParam, Param};
 use crate::entity::Entity;
 use crate::error::{OrmError, OrmResult};
-use crate::interceptor::{self, QueryInterceptor};
+use crate::interceptor::{param_refs, Scope};
 use crate::query::builder::QueryBuilder;
 use crate::relation::include::{IncludeMany, IncludeOne};
-use postgres::Client;
+use crate::sql::{self, DeleteMode, Op, MAX_PARAMS};
+use crate::transaction::{Transaction, TransactionOptions};
 use std::marker::PhantomData;
-use std::sync::Arc;
+use tokio_postgres::types::ToSql;
 
 /// A typed set representing a database table — the primary entry point for CRUD operations.
 ///
-/// Inspired by Entity Framework's `DbSet<T>`, this provides:
-/// - `add()` — INSERT a new entity
-/// - `find()` — SELECT by primary key
-/// - `all()` — SELECT all rows
-/// - `update()` — UPDATE by primary key (with optimistic concurrency support)
-/// - `remove()` — DELETE by primary key (or soft-delete if enabled)
-/// - `count()` — COUNT rows
-/// - `restore()` — undo soft-delete
-/// - `force_remove()` — hard delete even on soft-delete entities
-/// - `with_deleted()` — query including soft-deleted rows
+/// Obtained via `DbContext::set::<T>()` or `Transaction::set::<T>()`; operations
+/// execute immediately on that context's connection. Methods are blocking on a
+/// [`DbContext`](crate::DbContext) and `async` on an `AsyncDbContext`.
 ///
-/// Obtained via `DbContext::set::<T>()`.
-pub struct DbSet<'a, T: Entity> {
-    client: &'a mut Client,
-    filters: Vec<String>,
-    interceptors: Vec<Arc<dyn QueryInterceptor>>,
-    _marker: PhantomData<T>,
+/// Global filters restrict reads **and** writes: a row hidden by a filter can
+/// be neither found nor changed. Soft-deleted rows are hidden from reads.
+pub struct DbSet<'a, T: Entity, C: Driver = DefaultClient> {
+    client: &'a mut C,
+    scope: Scope,
+    _marker: PhantomData<fn() -> T>,
 }
 
-impl<'a, T: Entity> DbSet<'a, T> {
-    pub(crate) fn new(
-        client: &'a mut Client,
-        filters: Vec<String>,
-        interceptors: Vec<Arc<dyn QueryInterceptor>>,
-    ) -> Self {
+impl<'a, T: Entity, C: Driver> DbSet<'a, T, C> {
+    pub(crate) fn new(client: &'a mut C, scope: Scope) -> Self {
         DbSet {
             client,
-            filters,
-            interceptors,
+            scope,
             _marker: PhantomData,
         }
     }
 
-    /// Build a WHERE clause from global filters.
-    fn filter_sql(&self) -> String {
-        if self.filters.is_empty() {
-            String::new()
-        } else {
-            format!(" WHERE {}", self.filters.join(" AND "))
+    /// Start a filtered query — returns a chainable [`QueryBuilder`].
+    pub fn query(&mut self) -> QueryBuilder<'_, T, C> {
+        QueryBuilder::new(self.client, self.scope.clone())
+    }
+
+    /// A [`QueryBuilder`] that includes soft-deleted rows. Other global filters still apply.
+    pub fn with_deleted(&mut self) -> QueryBuilder<'_, T, C> {
+        let scope = Scope {
+            include_deleted: true,
+            ..self.scope.clone()
+        };
+        QueryBuilder::new(self.client, scope)
+    }
+
+    /// Eager-load a **one-to-many** relationship; `fk_column` is on `R`.
+    pub fn include_many<R: Entity>(&mut self, fk_column: &str) -> IncludeMany<'_, T, R, C> {
+        IncludeMany::new(self.client, self.scope.clone(), fk_column)
+    }
+
+    /// Eager-load a **many-to-one** (or one-to-one) relationship; `fk_column` is on `T`.
+    pub fn include_one<R: Entity>(&mut self, fk_column: &str) -> IncludeOne<'_, T, R, C> {
+        IncludeOne::new(self.client, self.scope.clone(), fk_column)
+    }
+
+    async fn do_add(&mut self, entity: &T) -> OrmResult<u64> {
+        let op = sql::insert_op(entity)?;
+        self.scope.run(self.client, &op).await
+    }
+
+    /// Run a write with RETURNING and decode the row it produced.
+    async fn returning(&mut self, mut op: Op) -> OrmResult<T> {
+        op.sql.push_str(&format!(
+            " RETURNING {}",
+            sql::quoted_columns(T::columns())?
+        ));
+        let params = param_refs(&op.params);
+        let rows = self
+            .scope
+            .query(self.client, op.operation, Some(op.table), &op.sql, &params)
+            .await?;
+        match rows.first() {
+            Some(row) => T::try_from_row(row),
+            None if op.versioned => Err(op.conflict()),
+            None => Err(OrmError::NotFound(format!(
+                "No matching {} found",
+                op.table
+            ))),
         }
     }
 
-    /// Build a WHERE clause combining pk = $1 with global filters.
-    fn pk_filter_sql(&self) -> String {
-        let mut conditions = vec![format!("{} = $1", T::primary_key())];
-        conditions.extend(self.filters.iter().cloned());
-        format!(" WHERE {}", conditions.join(" AND "))
-    }
-
-    /// Insert a new entity into the table.
-    /// Returns the number of affected rows (1 on success).
-    pub fn add(&mut self, entity: &T) -> OrmResult<u64> {
-        let columns = T::insert_columns();
-        let placeholders: Vec<String> = (1..=columns.len()).map(|i| format!("${}", i)).collect();
-
-        let sql = format!(
-            "INSERT INTO {} ({}) VALUES ({})",
-            T::table_name(),
-            columns.join(", "),
-            placeholders.join(", ")
-        );
-
-        let params = entity.insert_params();
-        let param_refs: Vec<&(dyn postgres::types::ToSql + Sync)> = params.into_iter().collect();
-        interceptor::intercepted_execute(&self.interceptors, self.client, &sql, &param_refs)
-    }
-
-    /// Find an entity by its primary key.
-    /// Returns `None` if no row matches.
-    /// Respects soft-delete filters — soft-deleted rows are excluded.
-    pub fn find<K>(&mut self, id: K) -> OrmResult<Option<T>>
-    where
-        K: postgres::types::ToSql + Sync,
-    {
-        let sql = format!(
-            "SELECT {} FROM {}{}",
-            T::columns().join(", "),
-            T::table_name(),
-            self.pk_filter_sql()
-        );
-
-        let rows = interceptor::intercepted_query(&self.interceptors, self.client, &sql, &[&id])?;
-        Ok(rows.first().map(T::from_row))
-    }
-
-    /// Retrieve all entities from the table.
-    /// Respects soft-delete filters — soft-deleted rows are excluded.
-    pub fn all(&mut self) -> OrmResult<Vec<T>> {
-        let sql = format!(
-            "SELECT {} FROM {}{}",
-            T::columns().join(", "),
-            T::table_name(),
-            self.filter_sql()
-        );
-
-        let rows = interceptor::intercepted_query(&self.interceptors, self.client, &sql, &[])?;
-        Ok(rows.iter().map(T::from_row).collect())
-    }
-
-    /// Delete an entity by its primary key.
-    ///
-    /// If the entity has `#[soft_delete]`, performs an `UPDATE SET is_deleted = true`
-    /// instead of a hard `DELETE`. Use `force_remove()` for a real DELETE.
-    pub fn remove<K>(&mut self, id: K) -> OrmResult<u64>
-    where
-        K: postgres::types::ToSql + Sync,
-    {
-        if let Some(col) = T::soft_delete_column() {
-            let sql = format!(
-                "UPDATE {} SET {} = true WHERE {} = $1",
-                T::table_name(),
-                col,
-                T::primary_key()
-            );
-            interceptor::intercepted_execute(&self.interceptors, self.client, &sql, &[&id])
-        } else {
-            let sql = format!(
-                "DELETE FROM {} WHERE {} = $1",
-                T::table_name(),
-                T::primary_key()
-            );
-            interceptor::intercepted_execute(&self.interceptors, self.client, &sql, &[&id])
-        }
-    }
-
-    /// Hard-delete an entity regardless of soft-delete settings.
-    pub fn force_remove<K>(&mut self, id: K) -> OrmResult<u64>
-    where
-        K: postgres::types::ToSql + Sync,
-    {
-        let sql = format!(
-            "DELETE FROM {} WHERE {} = $1",
-            T::table_name(),
-            T::primary_key()
-        );
-        interceptor::intercepted_execute(&self.interceptors, self.client, &sql, &[&id])
-    }
-
-    /// Restore a soft-deleted entity by setting the soft-delete column to false.
-    ///
-    /// Returns an error if the entity type does not use soft delete.
-    pub fn restore<K>(&mut self, id: K) -> OrmResult<u64>
-    where
-        K: postgres::types::ToSql + Sync,
-    {
-        if let Some(col) = T::soft_delete_column() {
-            let sql = format!(
-                "UPDATE {} SET {} = false WHERE {} = $1",
-                T::table_name(),
-                col,
-                T::primary_key()
-            );
-            interceptor::intercepted_execute(&self.interceptors, self.client, &sql, &[&id])
-        } else {
-            Err(OrmError::Validation(
-                "restore() is only available for soft-delete entities".into(),
-            ))
-        }
-    }
-
-    /// Update an entity using its primary key to identify the row.
-    ///
-    /// If the entity has `#[row_version]`, uses optimistic concurrency:
-    /// the UPDATE includes `WHERE version = <current>` and auto-increments
-    /// the version column. Returns `ConcurrencyError` if the row was
-    /// modified by another process.
-    pub fn update(&mut self, entity: &T) -> OrmResult<u64> {
-        let columns = T::insert_columns();
-        let rv_col = T::row_version_column();
-
-        let mut set_clauses: Vec<String> = Vec::new();
-        let mut param_list: Vec<&(dyn postgres::types::ToSql + Sync)> = Vec::new();
-        let all_params = entity.insert_params();
-        let mut param_idx = 1usize;
-
-        for (i, col) in columns.iter().enumerate() {
-            if rv_col == Some(*col) {
-                continue; // handled separately
-            }
-            set_clauses.push(format!("{} = ${}", col, param_idx));
-            param_list.push(all_params[i]);
-            param_idx += 1;
-        }
-
-        // Auto-increment row version in SQL
-        if let Some(rv) = rv_col {
-            set_clauses.push(format!("{} = {} + 1", rv, rv));
-        }
-
-        // WHERE pk = $N
-        let mut where_parts = vec![format!("{} = ${}", T::primary_key(), param_idx)];
-        param_list.push(entity.primary_key_value());
-        param_idx += 1;
-
-        // AND row_version = $N (optimistic concurrency check)
-        let rv_box = entity.row_version_value();
-        if let Some(ref rv_val) = rv_box {
-            where_parts.push(format!("{} = ${}", rv_col.unwrap(), param_idx));
-            param_list.push(&**rv_val);
-        }
-
-        let sql = format!(
-            "UPDATE {} SET {} WHERE {}",
-            T::table_name(),
-            set_clauses.join(", "),
-            where_parts.join(" AND ")
-        );
-
-        let rows =
-            interceptor::intercepted_execute(&self.interceptors, self.client, &sql, &param_list)?;
-
-        if rv_col.is_some() && rows == 0 {
-            return Err(OrmError::Concurrency(format!(
-                "Concurrency conflict on {}: row was modified by another process",
-                T::table_name()
-            )));
-        }
-
-        Ok(rows)
-    }
-
-    /// Start building a filtered query — returns a chainable `QueryBuilder`.
-    ///
-    /// Global filters and soft-delete filters are automatically applied.
-    ///
-    /// ```ignore
-    /// ctx.set::<User>().query()
-    ///     .where_eq("name", "Alice")
-    ///     .where_gt("age", 18)
-    ///     .order_by("name")
-    ///     .limit(10)
-    ///     .to_list()?;
-    /// ```
-    pub fn query(&mut self) -> QueryBuilder<'_, T> {
-        QueryBuilder::with_filters(self.client, self.filters.clone(), self.interceptors.clone())
-    }
-
-    /// Get a `QueryBuilder` that includes soft-deleted rows.
-    ///
-    /// Removes the automatic soft-delete filter while keeping other global filters.
-    pub fn with_deleted(&mut self) -> QueryBuilder<'_, T> {
-        let sd_filter = T::soft_delete_column().map(|c| format!("{} = false", c));
-        let filters: Vec<String> = self
-            .filters
-            .iter()
-            .filter(|f| sd_filter.as_ref() != Some(f))
-            .cloned()
-            .collect();
-        QueryBuilder::with_filters(self.client, filters, self.interceptors.clone())
-    }
-
-    // ─── Relationship Includes ────────────────────────────────
-
-    /// Eager-load a **one-to-many** relationship.
-    pub fn include_many<R: Entity>(&mut self, fk_column: &str) -> IncludeMany<'_, T, R> {
-        IncludeMany::new(self.client, fk_column)
-    }
-
-    /// Eager-load a **many-to-one** (or one-to-one) relationship.
-    pub fn include_one<R: Entity>(&mut self, fk_column: &str) -> IncludeOne<'_, T, R> {
-        IncludeOne::new(self.client, fk_column)
-    }
-
-    /// Insert multiple entities in a single transaction.
-    /// Returns the total number of inserted rows.
-    pub fn add_range(&mut self, entities: &[T]) -> OrmResult<u64> {
+    async fn do_add_range(&mut self, entities: &[T]) -> OrmResult<u64> {
         if entities.is_empty() {
             return Ok(0);
         }
-
-        let columns = T::insert_columns();
-        let placeholders: Vec<String> = (1..=columns.len()).map(|i| format!("${}", i)).collect();
-
-        let sql = format!(
-            "INSERT INTO {} ({}) VALUES ({})",
-            T::table_name(),
-            columns.join(", "),
-            placeholders.join(", ")
-        );
-
-        let mut total = 0u64;
-        let mut tx = self.client.transaction()?;
-        for entity in entities {
-            let params = entity.insert_params();
-            let param_refs: Vec<&(dyn postgres::types::ToSql + Sync)> =
-                params.into_iter().collect();
-            total += tx.execute(&sql, &param_refs)?;
-        }
-        tx.commit()?;
-        Ok(total)
-    }
-
-    /// Delete multiple entities by their primary keys.
-    /// Respects soft-delete — uses UPDATE for soft-delete entities.
-    pub fn remove_range<K>(&mut self, ids: &[K]) -> OrmResult<u64>
-    where
-        K: postgres::types::ToSql + Sync,
-    {
-        if ids.is_empty() {
-            return Ok(0);
-        }
-
-        let sql = if let Some(col) = T::soft_delete_column() {
-            format!(
-                "UPDATE {} SET {} = true WHERE {} = $1",
-                T::table_name(),
-                col,
-                T::primary_key()
-            )
+        // shortcut: at most 1000 rows per statement; raise it if huge imports need COPY-like speed.
+        let per_statement = (MAX_PARAMS / T::insert_columns().len().max(1)).clamp(1, 1000);
+        let per_statement = if T::insert_columns().is_empty() {
+            1
         } else {
-            format!(
-                "DELETE FROM {} WHERE {} = $1",
-                T::table_name(),
-                T::primary_key()
-            )
+            per_statement
         };
-
-        let mut total = 0u64;
-        let mut tx = self.client.transaction()?;
-        for id in ids {
-            total += tx.execute(&sql, &[id])?;
+        if entities.len() <= per_statement {
+            return insert_rows(self.client, &self.scope, entities).await;
         }
-        tx.commit()?;
+        let options = TransactionOptions::default();
+        let mut tx = Transaction::begin(&mut *self.client, self.scope.clone(), &options).await?;
+        let mut total = 0;
+        for chunk in entities.chunks(per_statement) {
+            let (client, scope) = tx.parts();
+            total += insert_rows(client, scope, chunk).await?;
+        }
+        tx.do_commit().await?;
         Ok(total)
     }
 
-    /// Count all entities in the table.
-    /// Respects soft-delete filters — soft-deleted rows are excluded.
-    pub fn count(&mut self) -> OrmResult<i64> {
+    async fn do_update(&mut self, entity: &T) -> OrmResult<u64> {
+        let op = sql::update_op(entity, self.scope.global_filters::<T>())?;
+        self.scope.run(self.client, &op).await
+    }
+
+    /// DELETE / soft delete / restore where the primary key satisfies `condition`.
+    async fn delete_where(
+        &mut self,
+        mode: DeleteMode,
+        condition: &str,
+        param: Param<'_>,
+    ) -> OrmResult<u64> {
+        let (operation, head) = sql::delete_head::<T>(mode)?;
+        let mut conditions = vec![format!(
+            "{} {condition}",
+            sql::quote_ident(T::primary_key())?
+        )];
+        conditions.extend_from_slice(self.scope.global_filters::<T>());
+        let sql = head + &sql::where_sql(&conditions);
+        let table = Some(T::table_name());
+        let rows = self
+            .scope
+            .execute(self.client, operation, table, &sql, &[param])
+            .await?;
+        Ok(rows.unwrap_or(0))
+    }
+
+    async fn do_remove_entity(&mut self, entity: &T) -> OrmResult<u64> {
+        let id = entity.primary_key_value_owned();
+        let op = sql::delete_op(id, Some(entity), self.scope.global_filters::<T>())?;
+        self.scope.run(self.client, &op).await
+    }
+
+    async fn do_find(&mut self, id: Param<'_>) -> OrmResult<Option<T>> {
+        let mut conditions = vec![format!("{} = $1", sql::quote_ident(T::primary_key())?)];
+        conditions.extend(self.scope.read_filters::<T>()?);
         let sql = format!(
-            "SELECT COUNT(*) FROM {}{}",
-            T::table_name(),
-            self.filter_sql()
+            "SELECT {} FROM {}{}",
+            sql::quoted_columns(T::columns())?,
+            sql::quote_ident(T::table_name())?,
+            sql::where_sql(&conditions)
         );
-        let rows = interceptor::intercepted_query(&self.interceptors, self.client, &sql, &[])?;
-        let count: i64 = rows[0].get(0);
-        Ok(count)
+        let table = Some(T::table_name());
+        let rows = self
+            .scope
+            .query(self.client, "SELECT", table, &sql, &[id])
+            .await?;
+        rows.first().map(T::try_from_row).transpose()
     }
 }
+
+async fn insert_rows<T: Entity, C: Driver>(
+    client: &mut C,
+    scope: &Scope,
+    entities: &[T],
+) -> OrmResult<u64> {
+    let op = Op {
+        sql: sql::insert_sql::<T>(entities.len())?,
+        params: entities
+            .iter()
+            .flat_map(|e| -> Vec<OwnedParam> { e.insert_params_owned() })
+            .collect(),
+        table: T::table_name(),
+        operation: "INSERT",
+        versioned: false,
+    };
+    scope.run(client, &op).await
+}
+
+macro_rules! dbset_api {
+    ($client:ty, [$($async:tt)?], $wait:ident) => {
+        impl<T: Entity> DbSet<'_, T, $client> {
+            /// Insert an entity. Returns the number of affected rows (1 on success).
+            pub $($async)? fn add(&mut self, entity: &T) -> OrmResult<u64> {
+                crate::driver::$wait!(self.do_add(entity))
+            }
+
+            /// Insert an entity and return the stored row, including generated values.
+            pub $($async)? fn add_returning(&mut self, entity: &T) -> OrmResult<T> {
+                crate::driver::$wait!(async { self.returning(sql::insert_op(entity)?).await })
+            }
+
+            /// Insert all entities or none of them.
+            pub $($async)? fn add_range(&mut self, entities: &[T]) -> OrmResult<u64> {
+                crate::driver::$wait!(self.do_add_range(entities))
+            }
+
+            /// Find an entity by its primary key. Hidden and soft-deleted rows are `None`.
+            pub $($async)? fn find<K: ToSql + Sync>(&mut self, id: K) -> OrmResult<Option<T>> {
+                crate::driver::$wait!(self.do_find(&id))
+            }
+
+            /// Retrieve all visible entities.
+            pub $($async)? fn all(&mut self) -> OrmResult<Vec<T>> {
+                crate::driver::$wait!(self.query().do_to_list())
+            }
+
+            /// Count all visible entities.
+            pub $($async)? fn count(&mut self) -> OrmResult<i64> {
+                crate::driver::$wait!(self.query().do_count())
+            }
+
+            /// Update every column of an entity, identified by its primary key.
+            ///
+            /// With `#[row_version]` the row must still have the entity's version,
+            /// which is then incremented; otherwise `Concurrency` is returned. The
+            /// entity in memory keeps its old version: re-read it, or use
+            /// [`update_returning`](Self::update_returning).
+            pub $($async)? fn update(&mut self, entity: &T) -> OrmResult<u64> {
+                crate::driver::$wait!(self.do_update(entity))
+            }
+
+            /// Like [`update`](Self::update), returning the stored row with its new
+            /// version. A missing row is `NotFound` (or `Concurrency` when versioned).
+            pub $($async)? fn update_returning(&mut self, entity: &T) -> OrmResult<T> {
+                crate::driver::$wait!(async {
+                    let op = sql::update_op(entity, self.scope.global_filters::<T>())?;
+                    self.returning(op).await
+                })
+            }
+
+            /// Delete by primary key; marks the row instead for `#[soft_delete]` entities.
+            /// The row version is not checked: use [`remove_entity`](Self::remove_entity).
+            pub $($async)? fn remove<K: ToSql + Sync>(&mut self, id: K) -> OrmResult<u64> {
+                crate::driver::$wait!(self.delete_where(DeleteMode::Respect, "= $1", &id))
+            }
+
+            /// Delete this exact entity: with `#[row_version]`, a stale one is a
+            /// `Concurrency` error.
+            pub $($async)? fn remove_entity(&mut self, entity: &T) -> OrmResult<u64> {
+                crate::driver::$wait!(self.do_remove_entity(entity))
+            }
+
+            /// Delete all rows with these primary keys in one statement.
+            pub $($async)? fn remove_range<K: ToSql + Sync>(&mut self, ids: &[K]) -> OrmResult<u64> {
+                if ids.is_empty() {
+                    return Ok(0);
+                }
+                crate::driver::$wait!(self.delete_where(DeleteMode::Respect, "= ANY($1)", &ids))
+            }
+
+            /// Physically delete a row regardless of soft-delete settings.
+            pub $($async)? fn force_remove<K: ToSql + Sync>(&mut self, id: K) -> OrmResult<u64> {
+                crate::driver::$wait!(self.delete_where(DeleteMode::Force, "= $1", &id))
+            }
+
+            /// Undo a soft delete. `Validation` error if the entity does not use soft delete.
+            pub $($async)? fn restore<K: ToSql + Sync>(&mut self, id: K) -> OrmResult<u64> {
+                crate::driver::$wait!(self.delete_where(DeleteMode::Restore, "= $1", &id))
+            }
+        }
+    };
+}
+crate::driver::for_each_provider!(dbset_api);

@@ -1,0 +1,32 @@
+[advisories]
+version = 2
+ignore = [
+    # Only for the optional feature `chrono`, which the default and the recommended configuration do
+    # not enable; scripts/test-features.sh fails if it gets in. No vulnerability is known.
+    # Remove together with the feature in 0.4: docs/decisions/ADR-011-date-and-time.md
+    { id = "RUSTSEC-2026-0543", reason = "chrono is unmaintained; optional compatibility feature" },
+]
+
+[licenses]
+version = 2
+allow = [
+    "Apache-2.0",
+    "BSD-3-Clause",
+    "BSL-1.0",
+    "CDLA-Permissive-2.0",
+    "ISC",
+    "MIT",
+    "Unicode-3.0",
+    "Zlib",
+]
+
+[licenses.private]
+ignore = true
+
+[bans]
+multiple-versions = "allow"
+wildcards = "allow"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"

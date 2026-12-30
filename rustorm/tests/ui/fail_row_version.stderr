@@ -1,0 +1,5 @@
+error: #[row_version] must be i16, i32 or i64 (not optional)
+ --> tests/ui/fail_row_version.rs:7:14
+  |
+7 |     version: Option<i32>,
+  |              ^^^^^^^^^^^

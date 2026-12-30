@@ -1,0 +1,21 @@
+[package]
+name = "axum-app"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+# Async only, `time` for dates, verified TLS. Neither `postgres` nor `chrono` is built.
+# Outside this repository use `git = "..."` with a fixed `rev`; `rustorm` on crates.io is another project.
+rustorm = { path = "../../rustorm", default-features = false, features = ["async", "time", "tls-rustls", "tracing"] }
+
+axum = "0.8"
+serde = { version = "1", features = ["derive"] }
+time = { version = "0.3", features = ["formatting", "serde-well-known"] }
+tokio = { version = "1.45", features = ["macros", "net", "rt-multi-thread", "signal", "time"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+uuid = { version = "1", features = ["serde", "v4"] }
+
+[dev-dependencies]
+tokio-postgres = "0.7.19"

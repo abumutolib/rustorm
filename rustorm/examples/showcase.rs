@@ -1,3 +1,4 @@
+mod common;
 use rustorm::prelude::*;
 use std::sync::Arc;
 use std::time::Duration;
@@ -64,9 +65,7 @@ impl DbSeeder for AppSeeder {
 }
 
 fn main() -> OrmResult<()> {
-    let mut ctx = DbContext::connect(
-        "Server=localhost;Port=5432;Database=RustTestDb;Username=postgres;Password=StarLab0101",
-    )?;
+    let mut ctx = DbContext::connect_with(&common::config()?)?;
 
     // ─── Query Interceptors & Logging ───────────────────
     println!("=== Interceptors & Logging ===");
@@ -192,9 +191,7 @@ fn main() -> OrmResult<()> {
 
     // ─── Connection Pool ────────────────────────────────
     println!("\n=== Connection Pool ===");
-    let config = DbConfig::from_connection_string(
-        "Server=localhost;Port=5432;Database=RustTestDb;Username=postgres;Password=StarLab0101",
-    )?;
+    let config = common::config()?;
     let pool = ConnectionPool::new(config, 5)?;
     println!(
         "  Pool created: max={}, total={}, idle={}",

@@ -1,3 +1,4 @@
+mod common;
 use rustorm::prelude::*;
 
 #[derive(Debug, Entity)]
@@ -21,9 +22,8 @@ struct Post {
 }
 
 fn main() -> OrmResult<()> {
-    let mut ctx = DbContext::connect(
-        "Server=localhost;Port=5432;Database=RustTestDb;Username=postgres;Password=postgres",
-    )?;
+    let mut ctx = DbContext::connect_with(&common::config()?)?;
+    ctx.ensure_created(&[User::table_def(), Post::table_def()])?;
 
     // ─── Basic CRUD ──────────────────────────────
 

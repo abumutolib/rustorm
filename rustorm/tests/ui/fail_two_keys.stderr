@@ -1,0 +1,5 @@
+error: composite primary keys are not supported
+ --> tests/ui/fail_two_keys.rs:7:5
+  |
+7 |     #[primary_key]
+  |     ^^^^^^^^^^^^^^

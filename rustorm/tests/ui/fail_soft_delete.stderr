@@ -1,0 +1,5 @@
+error: #[soft_delete] needs a field for the column "is_deleted"
+ --> tests/ui/fail_soft_delete.rs:4:1
+  |
+4 | #[soft_delete]
+  | ^^^^^^^^^^^^^^

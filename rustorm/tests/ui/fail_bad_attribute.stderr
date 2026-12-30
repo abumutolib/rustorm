@@ -1,0 +1,5 @@
+error: expected #[foreign_key("table", "column")]
+ --> tests/ui/fail_bad_attribute.rs:6:5
+  |
+6 |     #[foreign_key("users")]
+  |     ^^^^^^^^^^^^^^^^^^^^^^^

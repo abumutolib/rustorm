@@ -1,14 +1,179 @@
 [package]
 name = "rustorm"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
-description = "Entity Framework-style ORM for Rust with PostgreSQL"
+rust-version = "1.85"
+description = "Entity Framework-style PostgreSQL ORM with a blocking and a native async API"
 license = "MIT"
-authors = ["Your Name <your@email.com>"]
+repository = "https://github.com/abumutolib/rustorm"
+readme = "../README.md"
+keywords = ["orm", "postgres", "async", "database", "sql"]
+categories = ["database"]
+
+[package.metadata.docs.rs]
+all-features = true
+
+[features]
+default = ["sync", "time"]
+# Blocking API on the `postgres` crate.
+sync = ["dep:postgres"]
+# Native async API on `tokio-postgres`.
+async = ["dep:tokio", "dep:tokio-util"]
+# Verified TLS (rustls) for whichever providers are enabled.
+tls-rustls = ["dep:rustls", "dep:rustls-native-certs", "dep:tokio-postgres-rustls"]
+# `time` types <-> TIMESTAMPTZ, TIMESTAMP, DATE, TIME. Preferred.
+time = ["dep:time", "tokio-postgres/with-time-0_3"]
+# The same for `chrono`, for existing code; that crate is no longer maintained.
+chrono = ["dep:chrono", "tokio-postgres/with-chrono-0_4"]
+# Structured events through `tracing`; no subscriber is installed.
+tracing = ["dep:tracing"]
+# `serde_json::Value` <-> JSONB.
+json = ["dep:serde_json", "tokio-postgres/with-serde_json-1"]
+# `rust_decimal::Decimal` <-> NUMERIC.
+decimal = ["dep:rust_decimal"]
 
 [dependencies]
-postgres = { version = "0.19", features = ["with-uuid-1", "with-chrono-0_4"] }
+tokio-postgres = { version = "0.7.19", features = ["with-uuid-1"] }
+postgres = { version = "0.19.15", optional = true }
 thiserror = "1.0"
 uuid = { version = "1", features = ["v4"] }
-chrono = "0.4"
-rustorm-macros = { version = "0.2.0", path = "../rustorm-macros" }
+time = { version = "0.3.36", default-features = false, features = ["std"], optional = true }
+chrono = { version = "0.4", default-features = false, features = ["std"], optional = true }
+tokio = { version = "1.45", features = ["rt", "sync", "time", "macros"], optional = true }
+tokio-util = { version = "0.7.15", features = ["rt"], optional = true }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"], optional = true }
+rustls-native-certs = { version = "0.8", optional = true }
+tokio-postgres-rustls = { version = "0.14", default-features = false, features = ["aws-lc-rs"], optional = true }
+tracing = { version = "0.1", default-features = false, features = ["std"], optional = true }
+serde_json = { version = "1", optional = true }
+rust_decimal = { version = "1.36", default-features = false, features = ["std", "db-tokio-postgres"], optional = true }
+rustorm-macros = { version = "0.3.0", path = "../rustorm-macros" }
+
+[dev-dependencies]
+tokio = { version = "1.45", features = ["rt-multi-thread", "macros", "time", "net", "io-util"] }
+tokio-postgres = "0.7.19"
+postgres = "0.19.15"
+serde_json = "1"
+rust_decimal = { version = "1.36", default-features = false, features = ["std"] }
+trybuild = "1"
+rcgen = { version = "0.14", default-features = false, features = ["crypto", "ring", "pem"] }
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "std"] }
+
+[[example]]
+name = "simple_select"
+required-features = ["sync"]
+
+[[example]]
+name = "showcase"
+required-features = ["sync"]
+
+[[test]]
+name = "parity_sync"
+required-features = ["sync"]
+
+[[test]]
+name = "parity_async"
+required-features = ["async"]
+
+[[test]]
+name = "pool_sync"
+required-features = ["sync"]
+
+[[test]]
+name = "pool_async"
+required-features = ["async"]
+
+[[test]]
+name = "transactions"
+required-features = ["sync", "async"]
+
+[[test]]
+name = "replacement"
+required-features = ["async"]
+
+[[test]]
+name = "tls"
+required-features = ["sync", "async", "tls-rustls"]
+
+# Needs a prepared container: scripts/test-linux.sh tls
+[[test]]
+name = "tls_system_roots"
+test = false
+required-features = ["sync", "async", "tls-rustls"]
+
+# Takes a while: cargo test --release --all-features --test soak -- --nocapture
+[[test]]
+name = "soak"
+test = false
+harness = false
+required-features = ["sync", "async"]
+
+[[test]]
+name = "restart"
+required-features = ["sync", "async"]
+
+[[test]]
+name = "redaction"
+required-features = ["sync", "tracing"]
+
+[[example]]
+name = "sync_crud"
+required-features = ["sync"]
+
+[[example]]
+name = "optimistic_concurrency"
+required-features = ["sync"]
+
+[[example]]
+name = "unit_of_work"
+required-features = ["sync"]
+
+[[example]]
+name = "migrations"
+required-features = ["sync"]
+
+[[example]]
+name = "relationships"
+required-features = ["sync"]
+
+[[example]]
+name = "error_handling"
+required-features = ["sync"]
+
+[[example]]
+name = "async_crud"
+required-features = ["async"]
+
+[[example]]
+name = "pooling"
+required-features = ["async"]
+
+[[example]]
+name = "transactions"
+required-features = ["async"]
+
+[[example]]
+name = "row_locking"
+required-features = ["async"]
+
+[[example]]
+name = "raw_sql"
+required-features = ["async"]
+
+[[example]]
+name = "tls"
+required-features = ["sync", "tls-rustls"]
+
+# tests/ui/pass.rs maps every supported type.
+[[test]]
+name = "derive"
+required-features = ["sync", "async", "tls-rustls", "tracing", "json", "decimal", "time", "chrono"]
+
+[[test]]
+name = "uuid_and_time"
+required-features = ["sync", "chrono"]
+
+[[bench]]
+name = "orm"
+harness = false
+required-features = ["sync", "async"]

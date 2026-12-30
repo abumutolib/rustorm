@@ -1,14 +1,15 @@
+use crate::error::OrmResult;
 use crate::migration::schema::TableDef;
 use crate::relation::types::ForeignKeyDef;
-use postgres::types::ToSql;
-use postgres::Row;
+use tokio_postgres::types::ToSql;
+use tokio_postgres::Row;
 
 /// Core trait for mapping Rust structs to database tables.
 ///
 /// This is the foundation of the ORM — every struct that represents
 /// a database table must implement this trait.
 ///
-/// Use `#[derive(Entity)]` from `rustorm-macros` to auto-implement this trait.
+/// Use `#[derive(Entity)]` to auto-implement this trait.
 pub trait Entity: Sized {
     /// Returns the database table name
     fn table_name() -> &'static str;
@@ -31,8 +32,17 @@ pub trait Entity: Sized {
     /// Returns field values for INSERT (excludes auto-increment)
     fn insert_params(&self) -> Vec<&(dyn ToSql + Sync)>;
 
-    /// Constructs an entity instance from a database row
+    /// Constructs an entity from a database row.
+    ///
+    /// Panics if the row does not match; Rustorm itself calls [`try_from_row`](Self::try_from_row).
     fn from_row(row: &Row) -> Self;
+
+    /// Constructs an entity from a database row, reporting a mismatch as
+    /// [`OrmError::Decode`](crate::OrmError::Decode). The derive macro implements
+    /// this; manual implementations fall back to `from_row`.
+    fn try_from_row(row: &Row) -> OrmResult<Self> {
+        Ok(Self::from_row(row))
+    }
 
     // ─── Owned parameter methods (for change tracking) ────────
 

@@ -1,0 +1,55 @@
+# Runs for every change. scripts/test-linux.sh is the same script that developers run.
+name: CI
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        # `integration` fails if a PostgreSQL test was skipped.
+        steps: [lint package, features, msrv, dependencies, integration, tls]
+    name: linux (${{ matrix.steps }})
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with: { persist-credentials: false }
+      - run: sh scripts/test-linux.sh $STEPS
+        env: { STEPS: "${{ matrix.steps }}" }
+
+  windows:
+    runs-on: windows-2025
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with: { persist-credentials: false }
+      - run: rustup toolchain install stable --profile minimal; rustup default stable
+      # A private cluster from the PostgreSQL that the runner image ships.
+      - name: Start PostgreSQL
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $bin = $env:PGBIN
+          & "$bin/initdb" -D "$env:RUNNER_TEMP/pg" -U rustorm_test -A trust -E UTF8 --locale=C --no-sync
+          # A server started directly would inherit this step's output and keep the step open.
+          Start-Process "$bin/pg_ctl" -WindowStyle Hidden -ArgumentList "-D `"$env:RUNNER_TEMP/pg`" -l `"$env:RUNNER_TEMP/pg.log`" -o `"-p 15416 -c max_connections=300`" start"
+          $PSNativeCommandUseErrorActionPreference = $false
+          foreach ($i in 1..60) { & "$bin/pg_isready" -q -h 127.0.0.1 -p 15416; if ($LASTEXITCODE -eq 0) { break }; Start-Sleep 1 }
+          $PSNativeCommandUseErrorActionPreference = $true
+          & "$bin/createdb" -h 127.0.0.1 -p 15416 -U rustorm_test rustorm_test
+          $server = 'Host=127.0.0.1;Port=15416;Database=rustorm_test;Username=rustorm_test;Password=unused'
+          "RUSTORM_TEST_PG_BIN=$bin", "RUSTORM_TEST_SERVER=$server", "RUSTORM_EXAMPLE_DB=$server" >> $env:GITHUB_ENV
+      - run: ./scripts/test-integration.ps1

@@ -1,955 +1,542 @@
-# Rustorm — Entity Framework-Style ORM for Rust
+# Rustorm
 
-A full-featured ORM for PostgreSQL inspired by Entity Framework Core and LINQ, built entirely in Rust.
+An Entity Framework-style ORM for PostgreSQL: derive an entity, query it with a
+fluent or typed builder, collect changes in a unit of work, and migrate the schema.
+The same API exists twice — blocking, and natively async on Tokio.
 
-## Table of Contents
+- [Install](#install) · [Entities](#entities) · [Connect](#connect) · [CRUD](#crud)
+  · [Queries](#queries) · [Unit of work](#unit-of-work) · [Transactions](#transactions)
+- [Pools](#connection-pools) · [TLS](#tls) · [Relationships](#relationships)
+  · [Migrations](#migrations) · [Concurrency](#optimistic-concurrency)
+  · [Filters](#soft-delete-and-global-filters) · [Logging](#logging)
+- [Errors](#errors) · [Raw SQL](#raw-sql) · [Limitations](#limitations) · [More](#more-documentation)
 
-- [Getting Started](#getting-started)
-- [Defining Entities](#defining-entities)
-- [Connecting to the Database](#connecting-to-the-database)
-- [CRUD Operations (Immediate Mode)](#crud-operations-immediate-mode)
-- [Query Builder (LINQ-Style)](#query-builder-linq-style)
-- [Unit of Work (Change Tracking)](#unit-of-work-change-tracking)
-- [Relationships & Eager Loading](#relationships--eager-loading)
-- [Migrations & Schema Management](#migrations--schema-management)
-- [Soft Delete](#soft-delete)
-- [Optimistic Concurrency](#optimistic-concurrency)
-- [Global Query Filters](#global-query-filters)
-- [Query Interceptors & Logging](#query-interceptors--logging)
-- [Connection Pool](#connection-pool)
-- [Explicit Transactions](#explicit-transactions)
-- [Database Seeding](#database-seeding)
-- [Raw SQL](#raw-sql)
-- [Error Handling](#error-handling)
-- [Full Example](#full-example)
+Every Rust block below is compiled as a test. Complete programs are in
+[rustorm/examples](rustorm/examples), and a small web service is in
+[examples/axum-app](examples/axum-app).
 
----
-
-## Getting Started
-
-### Add to Cargo.toml
+## Install
 
 ```toml
 [dependencies]
-rustorm = { path = "../rustorm" }
-rustorm-macros = { path = "../rustorm-macros" }
+# A service: native async, `time`, verified TLS. No blocking driver and no chrono.
+rustorm = { git = "https://github.com/abumutolib/rustorm", rev = "<commit>", default-features = false, features = ["async", "time", "tls-rustls", "tracing"] }
 ```
 
-> **Note:** Rustorm uses `postgres = "0.19"` under the hood. You only need to add `rustorm` as a dependency.
+Rustorm is not on crates.io. The package named `rustorm` there is a different project.
 
-### Import the Prelude
-
-```rust
-use rustorm::prelude::*;
-```
-
-This brings in all commonly used types: `Entity`, `DbContext`, `DbSet`, `DbConfig`, `QueryBuilder`, `OrmError`, `OrmResult`, etc.
-
----
-
-## Defining Entities
-
-Use `#[derive(Entity)]` to map a Rust struct to a database table. The derive macro auto-generates the `Entity` trait implementation.
-
-### Basic Entity
-
-```rust
-use rustorm::prelude::*;
-
-#[derive(Entity, Clone, Debug)]
-#[table("users")]
-struct User {
-    #[primary_key]
-    #[auto_increment]
-    id: i32,
-    name: String,
-    email: String,
-}
-```
-
-### Derive Attributes Reference
-
-| Attribute | Level | Description |
+| Feature | Default | Adds |
 |---|---|---|
-| `#[table("name")]` | Struct | Sets the database table name. Default: snake_case struct name + "s" (e.g., `User` → `users`) |
-| `#[primary_key]` | Field | Marks the primary key column. Default: field named `id` |
-| `#[auto_increment]` | Field | Excludes field from INSERT (DB generates value via SERIAL) |
-| `#[column("name")]` | Field | Sets a custom column name. Default: field name as-is |
-| `#[foreign_key("table", "column")]` | Field | Declares a foreign key relationship |
-| `#[soft_delete]` | Struct | Enables soft delete using `is_deleted` column |
-| `#[soft_delete("column")]` | Struct | Enables soft delete using a custom column name |
-| `#[row_version]` | Field | Enables optimistic concurrency on this field |
+| `sync` | yes | blocking API on the `postgres` crate |
+| `async` | | native async API on `tokio-postgres` |
+| `time` | yes | date and time types of the `time` crate |
+| `chrono` | | the same for `chrono`, for existing code; that crate is unmaintained |
+| `tls-rustls` | | verified TLS for the enabled providers |
+| `tracing` | | structured events; no subscriber is installed |
+| `json` | | `serde_json::Value` as `JSONB` |
+| `decimal` | | `rust_decimal::Decimal` as `NUMERIC` |
 
-### Type Mappings
+At least one provider is required. For async only, set `default-features = false`.
+Requires Rust 1.85. Tested with PostgreSQL 16, 17 and 18 on Linux, and 16 on Windows.
 
-| Rust Type | PostgreSQL Type |
-|---|---|
-| `i16` | `SMALLINT` (or `SMALLSERIAL` with `#[auto_increment]`) |
-| `i32` | `INTEGER` (or `SERIAL` with `#[auto_increment]`) |
-| `i64` | `BIGINT` (or `BIGSERIAL` with `#[auto_increment]`) |
-| `f32` | `REAL` |
-| `f64` | `DOUBLE PRECISION` |
-| `bool` | `BOOLEAN` |
-| `String` | `TEXT` |
-| `Vec<u8>` | `BYTEA` |
-| `Option<T>` | Nullable version of T |
-
-### Entity with Relationships
+## Entities
 
 ```rust
-#[derive(Entity, Clone, Debug)]
-#[table("posts")]
-struct Post {
-    #[primary_key]
-    #[auto_increment]
-    id: i32,
-    title: String,
-    body: String,
-    #[foreign_key("users", "id")]
-    user_id: i32,
-}
-```
-
----
-
-## Connecting to the Database
-
-### EF-Style Connection String
-
-```rust
-let mut ctx = DbContext::connect(
-    "Server=localhost;Port=5432;Database=mydb;Username=postgres;Password=secret"
-)?;
-```
-
-Supported key aliases:
-- `Server` / `Host`
-- `Port`
-- `Database` / `Db`
-- `Username` / `User` / `Uid`
-- `Password` / `Pwd`
-
-### Raw PostgreSQL Connection String
-
-```rust
-let mut ctx = DbContext::connect_raw(
-    "host=localhost port=5432 dbname=mydb user=postgres password=secret"
-)?;
-```
-
-### Using DbConfig
-
-```rust
-let config = DbConfig::new("localhost", 5432, "mydb", "postgres", "secret");
-let mut ctx = DbContext::connect_with(&config)?;
-```
-
-### From an Existing Client (e.g., from a Connection Pool)
-
-```rust
-let client = pool.take()?;
-let mut ctx = DbContext::from_client(client)?;
-```
-
----
-
-## CRUD Operations (Immediate Mode)
-
-Use `ctx.set::<T>()` to get a `DbSet<T>` — operations execute **immediately**.
-
-### Insert
-
-```rust
-let user = User { id: 0, name: "Alice".into(), email: "alice@example.com".into() };
-ctx.set::<User>().add(&user)?;
-```
-
-### Insert Multiple
-
-```rust
-let users = vec![
-    User { id: 0, name: "Bob".into(), email: "bob@example.com".into() },
-    User { id: 0, name: "Carol".into(), email: "carol@example.com".into() },
-];
-ctx.set::<User>().add_range(&users)?;
-```
-
-### Find by Primary Key
-
-```rust
-let user = ctx.set::<User>().find(1)?;
-match user {
-    Some(u) => println!("Found: {}", u.name),
-    None    => println!("Not found"),
-}
-```
-
-### Get All
-
-```rust
-let users = ctx.set::<User>().all()?;
-for u in &users {
-    println!("{}: {}", u.id, u.name);
-}
-```
-
-### Update
-
-```rust
-let mut user = ctx.set::<User>().find(1)?.unwrap();
-user.name = "Alice Smith".into();
-ctx.set::<User>().update(&user)?;
-```
-
-### Delete
-
-```rust
-ctx.set::<User>().remove(1)?;
-```
-
-### Delete Multiple
-
-```rust
-ctx.set::<User>().remove_range(&[2, 3, 4])?;
-```
-
-### Count
-
-```rust
-let total = ctx.set::<User>().count()?;
-println!("Total users: {}", total);
-```
-
----
-
-## Query Builder (LINQ-Style)
-
-Access the query builder via `ctx.set::<T>().query()`. All methods are chainable.
-
-### Basic Filtering
-
-```rust
-let users = ctx.set::<User>().query()
-    .where_eq("name", "Alice".to_string())
-    .to_list()?;
-```
-
-### Available WHERE Methods
-
-```rust
-.where_eq("col", value)         // col = value
-.where_neq("col", value)        // col != value
-.where_gt("col", value)         // col > value
-.where_gte("col", value)        // col >= value
-.where_lt("col", value)         // col < value
-.where_lte("col", value)        // col <= value
-.where_like("col", "%pattern%".to_string())   // col LIKE pattern
-.where_ilike("col", "%pattern%".to_string())  // col ILIKE pattern (case-insensitive)
-.where_null("col")              // col IS NULL
-.where_not_null("col")          // col IS NOT NULL
-.where_between("col", low, high) // col >= low AND col <= high
-```
-
-### OR Conditions
-
-```rust
-let users = ctx.set::<User>().query()
-    .or(|q| q
-        .where_eq("name", "Alice".to_string())
-        .where_eq("name", "Bob".to_string())
-    )
-    .to_list()?;
-// WHERE (name = $1 OR name = $2)
-```
-
-### Sorting
-
-```rust
-let users = ctx.set::<User>().query()
-    .order_by("name")          // ASC
-    .order_by_desc("id")       // DESC
-    .to_list()?;
-```
-
-### Pagination
-
-```rust
-// Manual
-let users = ctx.set::<User>().query()
-    .limit(10)
-    .offset(20)
-    .to_list()?;
-
-// Shorthand (1-based page number)
-let page2 = ctx.set::<User>().query()
-    .paginate(2, 10)   // page 2, 10 per page
-    .to_list()?;
-```
-
-### Terminal Operations
-
-```rust
-.to_list()?        // Vec<T>        — all matching entities
-.first()?          // Option<T>     — first match (or None)
-.single()?         // T             — exactly one match (error if 0 or 2+)
-.any()?            // bool          — true if any row matches
-.count()?          // i64           — count of matching rows
-```
-
-### Aggregates
-
-```rust
-let total  = ctx.set::<Order>().query().sum("amount")?;   // Option<f64>
-let avg    = ctx.set::<Order>().query().avg("amount")?;    // Option<f64>
-let min    = ctx.set::<Order>().query().min("amount")?;    // Option<f64>
-let max    = ctx.set::<Order>().query().max("amount")?;    // Option<f64>
-```
-
-### Combined Example
-
-```rust
-let recent_admins = ctx.set::<User>().query()
-    .where_eq("role", "admin".to_string())
-    .where_gte("age", 18)
-    .where_not_null("email")
-    .order_by_desc("created_at")
-    .paginate(1, 25)
-    .to_list()?;
-```
-
----
-
-## Unit of Work (Change Tracking)
-
-Queue multiple changes and commit them in a **single transaction**.
-
-### Queue Changes
-
-```rust
-// Queue inserts
-ctx.add(&User { id: 0, name: "Alice".into(), email: "alice@example.com".into() });
-ctx.add(&User { id: 0, name: "Bob".into(), email: "bob@example.com".into() });
-
-// Queue updates
-let mut user = ctx.set::<User>().find(1)?.unwrap();
-user.name = "Updated".into();
-ctx.update(&user);
-
-// Queue deletes
-ctx.remove::<User>(5);           // by primary key
-ctx.remove_entity(&some_user);   // by entity reference
-```
-
-### Commit All
-
-```rust
-let affected_rows = ctx.save_changes()?;
-println!("Applied {} changes", affected_rows);
-```
-
-### Inspect Pending Changes
-
-```rust
-if ctx.has_changes() {
-    println!("Pending: {}", ctx.pending_count());
-
-    let summary = ctx.change_summary();
-    println!("  Added:    {}", summary.added);
-    println!("  Modified: {}", summary.modified);
-    println!("  Deleted:  {}", summary.deleted);
-}
-```
-
-### Discard Changes
-
-```rust
-ctx.discard_changes(); // clears all pending changes without executing
-```
-
----
-
-## Relationships & Eager Loading
-
-### One-to-Many (e.g., User → Posts)
-
-```rust
-// Via DbSet
-let users_with_posts = ctx.set::<User>()
-    .include_many::<Post>("user_id")
-    .load()?;
-
-for item in &users_with_posts {
-    println!("User: {} has {} posts", item.entity.name, item.related.len());
-}
-
-// Via QueryBuilder (with filters)
-let filtered = ctx.set::<User>().query()
-    .where_eq("name", "Alice".to_string())
-    .include_many::<Post>("user_id")?;
-```
-
-Returns `Vec<Related<User, Post>>` where:
-```rust
-struct Related<T, R> {
-    pub entity: T,       // parent entity
-    pub related: Vec<R>, // child entities
-}
-```
-
-### Many-to-One (e.g., Post → User)
-
-```rust
-let posts_with_author = ctx.set::<Post>()
-    .include_one::<User>("user_id")
-    .load()?;
-
-for item in &posts_with_author {
-    println!("Post: {} by {:?}", item.entity.title, item.related.as_ref().map(|u| &u.name));
-}
-```
-
-Returns `Vec<WithOne<Post, User>>` where:
-```rust
-struct WithOne<T, R> {
-    pub entity: T,            // parent entity
-    pub related: Option<R>,   // related entity (None if FK is NULL)
-}
-```
-
----
-
-## Migrations & Schema Management
-
-### Auto-Migrate
-
-Compares desired schema to actual database and applies all changes:
-
-```rust
-let result = ctx.migrate(&[
-    User::table_def(),
-    Post::table_def(),
-])?;
-println!("{}", result); // summary of applied operations
-```
-
-### Preview SQL (Dry Run)
-
-```rust
-let result = ctx.migration_sql(&[
-    User::table_def(),
-    Post::table_def(),
-])?;
-
-for op in &result.operations {
-    println!("-- {}", op.to_sql());
-}
-```
-
-### Ensure Tables Exist
-
-Creates missing tables without modifying existing ones:
-
-```rust
-ctx.ensure_created(&[
-    User::table_def(),
-    Post::table_def(),
-])?;
-```
-
-### Drop Tables
-
-```rust
-ctx.ensure_deleted(&["posts", "users"])?;
-```
-
-### Named Migrations
-
-```rust
-use rustorm::prelude::MigrationOp;
-
-ctx.apply_migration("001_add_status_column", &[
-    MigrationOp::RawSql("ALTER TABLE users ADD COLUMN status TEXT DEFAULT 'active'".into()),
-])?;
-
-// Check applied migrations
-let applied = ctx.applied_migrations()?;
-for name in &applied {
-    println!("Applied: {}", name);
-}
-```
-
-### Migration Operations
-
-| Operation | Description |
-|---|---|
-| `MigrationOp::CreateTable(TableDef)` | CREATE TABLE from definition |
-| `MigrationOp::DropTable(name)` | DROP TABLE CASCADE |
-| `MigrationOp::AddColumn(table, ColumnDef)` | ALTER TABLE ADD COLUMN |
-| `MigrationOp::DropColumn(table, column)` | ALTER TABLE DROP COLUMN |
-| `MigrationOp::AlterColumnType(table, column, new_type)` | ALTER COLUMN TYPE |
-| `MigrationOp::AddForeignKey(table, ForeignKeyConstraint)` | ADD CONSTRAINT FOREIGN KEY |
-| `MigrationOp::DropForeignKey(table, constraint_name)` | DROP CONSTRAINT |
-| `MigrationOp::RawSql(sql)` | Execute arbitrary SQL |
-
----
-
-## Soft Delete
-
-Mark entities as deleted without physically removing them from the database.
-
-### Enable Soft Delete
-
-```rust
-#[derive(Entity, Clone, Debug)]
-#[table("articles")]
-#[soft_delete]                   // uses "is_deleted" column by default
+use rustorm::prelude::*;
+
+#[derive(Debug, Clone, Entity)]
+#[table("app.articles")]
+#[soft_delete]
 struct Article {
-    #[primary_key]
     #[auto_increment]
-    id: i32,
+    id: i64,
+    #[column("headline")]
     title: String,
-    is_deleted: bool,            // must exist in the struct
+    #[foreign_key("app.users", "id")]
+    author_id: Option<i32>,
+    #[sql_type("VARCHAR(40)")]
+    #[generated]
+    slug: Option<String>,
+    #[row_version]
+    version: i32,
+    is_deleted: bool,
+    #[not_mapped]
+    cached: bool,
+}
+```
+
+| Attribute | On | Meaning |
+|---|---|---|
+| `#[table("name")]` | struct | table, optionally `schema.name`; default: snake case plus `s` |
+| `#[soft_delete]`, `#[soft_delete("col")]` | struct | removing sets a flag instead of deleting |
+| `#[rustorm(crate = "path")]` | struct | path of a renamed `rustorm` dependency |
+| `#[primary_key]` | field | default: the field named `id` |
+| `#[auto_increment]` | field | `SERIAL`; not sent on insert |
+| `#[generated]` | field | the database fills it; not sent on insert |
+| `#[column("name")]` | field | column name |
+| `#[sql_type("TYPE")]` | field | column type in generated schemas |
+| `#[sql_default("expr")]` | field | column default in generated schemas, such as `now()` |
+| `#[foreign_key("table", "column")]` | field | relationship |
+| `#[row_version]` | field | optimistic concurrency; `i16`, `i32` or `i64` |
+| `#[not_mapped]` | field | not a column; filled with `Default` when read |
+
+Mistakes such as a missing key, a duplicate column, an invalid name or an
+unsupported type are compile errors that point at the field.
+
+| Rust | PostgreSQL | Rust | PostgreSQL |
+|---|---|---|---|
+| `i16` / `i32` / `i64` | `SMALLINT` / `INTEGER` / `BIGINT` | `Uuid` | `UUID` |
+| `f32` / `f64` | `REAL` / `DOUBLE PRECISION` | `OffsetDateTime` | `TIMESTAMPTZ` |
+| `bool` | `BOOLEAN` | `PrimitiveDateTime` | `TIMESTAMP` |
+| `String` | `TEXT` | `Date` / `Time` | `DATE` / `TIME` |
+| `Vec<u8>` | `BYTEA` | `Vec<T>` | array of `T` |
+
+The date types are those of `time`. With the feature `chrono`, `DateTime<Utc>`, `NaiveDateTime`,
+`NaiveDate` and `NaiveTime` map to the same columns. PostgreSQL stores an instant with
+microseconds: an `OffsetDateTime` comes back in UTC, without its original offset and without
+nanoseconds. `infinity` is a decoding error.
+
+`Option<T>` is the nullable form. Implement `rustorm::types::TypeMapping` for your own types.
+
+**Names.** `users`, `Users` and `USERS` all mean the table `users`, as in SQL. To
+keep the case of a name, quote it: `#[table("\"Users\"")]`. Everything is quoted in
+the generated SQL, so reserved words work.
+
+## Connect
+
+```rust,no_run
+use rustorm::prelude::*;
+
+fn blocking() -> OrmResult<()> {
+    let url = std::env::var("APP_DATABASE").expect("APP_DATABASE");
+    // Host=db.internal;Port=5432;Database=app;Username=app;Password="p;w'd";SslMode=VerifyFull
+    let mut db = DbContext::connect(&url)?;
+    db.raw_execute("SELECT 1", &[])?;
+    Ok(())
 }
 
-// Or with a custom column name:
-#[soft_delete("deleted")]
+async fn native() -> OrmResult<()> {
+    let config = DbConfig::new("localhost", 5432, "app", "app", "secret");
+    let mut db = AsyncDbContext::connect_with(&config).await?;
+    db.raw_execute("SELECT 1", &[]).await?;
+    Ok(())
+}
 ```
 
-### Behavior
+The connection string accepts `Host`/`Server`, `Port`, `Database`/`Db`,
+`Username`/`User`/`Uid`, `Password`/`Pwd`, `SslMode`, `RootCertificate` and
+`Timeout`. Quote values that contain `;`. Other keys are ignored, except
+unsupported TLS keys, which are errors. The password is
+never part of `Debug`, `Display`, errors or log events.
 
-```rust
-// remove() sets is_deleted = true (instead of DELETE)
-ctx.set::<Article>().remove(1)?;
+## CRUD
 
-// all() and find() automatically exclude soft-deleted rows
-let articles = ctx.set::<Article>().all()?;  // only non-deleted
+The async version of every method below is the same call followed by `.await`.
 
-// Include soft-deleted rows
-let all_articles = ctx.set::<Article>().with_deleted().to_list()?;
+```rust,no_run
+use rustorm::prelude::*;
 
-// Restore a soft-deleted entity
-ctx.set::<Article>().restore(1)?;
-
-// Permanently delete (bypass soft delete)
-ctx.set::<Article>().force_remove(1)?;
-```
-
----
-
-## Optimistic Concurrency
-
-Prevent lost updates when multiple processes modify the same row.
-
-### Enable Row Versioning
-
-```rust
-#[derive(Entity, Clone, Debug)]
-#[table("products")]
-struct Product {
-    #[primary_key]
+#[derive(Debug, Clone, Entity)]
+struct User {
     #[auto_increment]
     id: i32,
     name: String,
-    price: f64,
-    #[row_version]              // enables optimistic concurrency
-    version: i32,
+}
+
+fn crud(db: &mut DbContext) -> OrmResult<()> {
+    let ann = User { id: 0, name: "Ann".into() };
+    let mut ann = db.set::<User>().add_returning(&ann)?; // now has its id
+    db.set::<User>().add_range(&[ann.clone(), ann.clone()])?; // one transaction
+
+    ann.name = "Anna".into();
+    db.set::<User>().update(&ann)?;
+    let found: Option<User> = db.set::<User>().find(ann.id)?;
+    let everyone: Vec<User> = db.set::<User>().all()?;
+    println!("{found:?} of {}", everyone.len());
+
+    db.set::<User>().remove(ann.id)?;
+    db.set::<User>().remove_range(&[1, 2, 3])?;
+    Ok(())
 }
 ```
 
-### How It Works
+## Queries
 
-When updating, the ORM automatically:
-1. Adds `WHERE version = <current_value>` to the UPDATE statement
-2. Adds `SET version = version + 1` to auto-increment the version
-3. Returns `OrmError::Concurrency` if the row was modified by another process (0 rows affected)
+```rust,no_run
+use rustorm::prelude::*;
 
-```rust
-let mut product = ctx.set::<Product>().find(1)?.unwrap();
-product.price = 29.99;
+#[derive(Debug, Clone, Entity)]
+struct User {
+    #[auto_increment]
+    id: i32,
+    name: String,
+    age: Option<i32>,
+}
 
-match ctx.set::<Product>().update(&product) {
-    Ok(_) => println!("Updated successfully"),
-    Err(OrmError::Concurrency(msg)) => println!("Conflict: {}", msg),
-    Err(e) => return Err(e),
+fn queries(db: &mut DbContext) -> OrmResult<()> {
+    // Typed: a wrong column or value type does not compile.
+    let adults = db
+        .set::<User>()
+        .query()
+        .filter(User::AGE.ge(18).and(User::NAME.like("A%").or(User::NAME.eq("Bob"))))
+        .order_by(User::NAME.asc())
+        .paginate(1, 20)
+        .to_list()?;
+
+    // By name, for example when the column is chosen at run time.
+    let ids = db
+        .set::<User>()
+        .query()
+        .where_in("name", vec!["Ann", "Bob"])
+        .or(|q| q.where_null("age").where_gt("age", 65))
+        .pluck::<i32>("id")?;
+
+    // An error unless exactly one row matches.
+    let one: User = db.set::<User>().query().where_eq("id", 1).single()?;
+
+    // Set-based writes need a condition.
+    db.set::<User>().query().where_eq("id", one.id).update(|set| set.set("age", 30))?;
+    db.set::<User>().query().where_lt("age", 0).delete()?;
+    println!("{} {}", adults.len(), ids.len());
+    Ok(())
 }
 ```
 
----
+- Filters: `where_eq`, `neq`, `gt`, `gte`, `lt`, `lte`, `like`, `ilike`, `between`, `in`,
+  `not_in`, `null`, `not_null`, `raw`. Successive filters are joined with AND; those inside
+  `or(..)` with OR.
+- Results: `to_list`, `first`, `single`, `single_or_default`, `any`, `count`, `sum`, `sum_as`,
+  `avg`, `min`, `max`, `pluck`.
+- Values are always bound as parameters. Column names are validated and quoted;
+  SQL expressions are accepted only by `where_raw`. For user input in `LIKE`, use
+  `rustorm::sql::escape_like`.
 
-## Global Query Filters
+## Unit of work
 
-Automatically apply WHERE conditions to all queries for an entity type. Useful for multi-tenancy, row-level security, or custom filtering.
+```rust,no_run
+use rustorm::prelude::*;
 
-### Add Filters
+#[derive(Debug, Clone, Entity)]
+struct Task {
+    id: i32,
+    title: String,
+}
 
-```rust
-// All Post queries will include: WHERE tenant_id = 1
-ctx.add_global_filter::<Post>("tenant_id = 1");
-
-// Multiple filters are ANDed together
-ctx.add_global_filter::<Post>("status = 'published'");
-
-// Now all Post queries automatically include both conditions:
-let posts = ctx.set::<Post>().all()?;
-// SELECT ... FROM posts WHERE tenant_id = 1 AND status = 'published'
+fn unit_of_work(db: &mut DbContext) -> OrmResult<()> {
+    db.add(&Task { id: 1, title: "write".into() });
+    db.update(&Task { id: 1, title: "rewrite".into() });
+    db.remove::<Task, _>(2);
+    println!("{}", db.change_summary());
+    db.save_changes()?; // in the order they were queued, all or nothing
+    Ok(())
+}
 ```
 
-### Remove Filters
+After an error nothing was stored and the queue is unchanged, so `save_changes` can be
+repeated. The exception is `UnknownCommitOutcome` (see [Errors](#errors)): the context
+then refuses to save until you call `discard_changes()`.
 
-```rust
-ctx.clear_global_filters::<Post>();    // clear filters for Post only
-ctx.clear_all_global_filters();        // clear filters for all entities
-```
+## Transactions
 
----
-
-## Query Interceptors & Logging
-
-Intercept every SQL query for logging, auditing, metrics, or caching.
-
-### Built-in Loggers
-
-```rust
-use std::sync::Arc;
+```rust,no_run
+use rustorm::prelude::*;
 use std::time::Duration;
 
-// Log all SQL to stderr
-ctx.add_interceptor(Arc::new(PrintLogger));
+#[derive(Debug, Clone, Entity)]
+struct Account {
+    id: i32,
+    balance: i64,
+}
 
-// Log only slow queries
-ctx.add_interceptor(Arc::new(SlowQueryLogger {
-    threshold: Duration::from_millis(100),
-}));
-```
-
-### Custom Interceptor
-
-```rust
-use rustorm::prelude::{QueryInterceptor, QueryEvent};
-
-struct AuditInterceptor;
-
-impl QueryInterceptor for AuditInterceptor {
-    fn before_query(&self, event: &QueryEvent) -> bool {
-        println!("[AUDIT] SQL: {} (params: {})", event.sql, event.param_count);
-        true // return false to suppress execution
+async fn withdraw(db: &mut AsyncDbContext, id: i32, amount: i64) -> OrmResult<bool> {
+    let options = TransactionOptions::new()
+        .isolation(IsolationLevel::ReadCommitted)
+        .lock_timeout(Duration::from_secs(2))
+        .statement_timeout(Duration::from_secs(5));
+    let mut tx = db.begin_transaction_with(&options).await?;
+    let mut account =
+        tx.set::<Account>().query().where_eq("id", id).for_update().single().await?;
+    if account.balance < amount {
+        return Ok(false); // dropping the transaction rolls it back
     }
+    account.balance -= amount;
+    tx.set::<Account>().update(&account).await?;
+    tx.commit().await?;
+    Ok(true)
+}
 
-    fn after_query(&self, event: &QueryEvent) {
-        if let Some(duration) = event.duration {
-            println!("[AUDIT] Completed in {:.2}ms", duration.as_secs_f64() * 1000.0);
+async fn withdraw_with_retry(db: &mut AsyncDbContext) -> OrmResult<bool> {
+    let mut attempts = RetryPolicy::new(3).attempts();
+    loop {
+        match withdraw(db, 1, 10).await {
+            // Repeats serialization failures and deadlocks; returns everything else.
+            Err(error) => attempts.retry(error).await?,
+            done => return done,
         }
     }
-
-    fn on_error(&self, sql: &str, error: &str) {
-        eprintln!("[AUDIT ERROR] {} — Query: {}", error, sql);
-    }
 }
-
-ctx.add_interceptor(Arc::new(AuditInterceptor));
 ```
 
-### QueryEvent Fields
+- `savepoint()` nests; a failure inside it does not spoil the outer transaction.
+- Locks: `for_update`, `for_no_key_update`, `for_share`, `for_key_share`, each with
+  `nowait()` or `skip_locked()`.
+- Committing after an ignored statement error returns `TransactionAborted`. PostgreSQL
+  itself would answer such a `COMMIT` with a silent rollback.
+- The blocking provider offers `with_retry(&options, &policy, |tx| ..)` and
+  `transaction(|tx| ..)`.
 
-| Field | Type | Description |
-|---|---|---|
-| `sql` | `&str` | The SQL statement |
-| `param_count` | `usize` | Number of parameters |
-| `duration` | `Option<Duration>` | Execution time (set in `after_query`) |
-| `rows_affected` | `Option<u64>` | Row count (set in `after_query`) |
+## Connection pools
 
-### Remove Interceptors
+```rust,no_run
+use rustorm::prelude::*;
+use std::time::Duration;
 
-```rust
-ctx.clear_interceptors();
-```
-
----
-
-## Connection Pool
-
-Thread-safe connection pooling with auto-return.
-
-### Create a Pool
-
-```rust
-let config = DbConfig::new("localhost", 5432, "mydb", "postgres", "secret");
-let pool = ConnectionPool::new(config, 10)?; // max 10 connections
-```
-
-### Borrow a Connection
-
-```rust
-{
-    let mut conn = pool.get()?; // blocks if pool is exhausted
-    conn.client().query("SELECT 1", &[])?;
-} // connection auto-returns to pool on drop
-```
-
-### Use with DbContext
-
-```rust
-let client = pool.take()?; // takes ownership (not returned to pool)
-let mut ctx = DbContext::from_client(client)?;
-
-ctx.set::<User>().add(&user)?;
-```
-
-### Pool Stats
-
-```rust
-println!("Idle:  {}", pool.idle_count());   // connections waiting in pool
-println!("Total: {}", pool.total_count());  // total connections created
-println!("Max:   {}", pool.max_size());     // max pool capacity
-```
-
----
-
-## Explicit Transactions
-
-Execute multiple operations in a single transaction with automatic rollback on error.
-
-```rust
-ctx.transaction(|tx| {
-    tx.execute("INSERT INTO users (name, email) VALUES ($1, $2)",
-        &[&"Alice", &"alice@example.com"])?;
-    tx.execute("INSERT INTO users (name, email) VALUES ($1, $2)",
-        &[&"Bob", &"bob@example.com"])?;
+async fn pooled() -> OrmResult<()> {
+    let pool = AsyncConnectionPool::builder()
+        .min_connections(2)
+        .max_connections(16)
+        .connect_timeout(Duration::from_secs(5))
+        .acquire_timeout(Duration::from_secs(3))
+        .idle_timeout(Duration::from_secs(600))
+        .max_lifetime(Duration::from_secs(1800))
+        .build(DbConfig::new("localhost", 5432, "app", "app", "secret"))
+        .await?;
+    let mut db = pool.acquire().await?; // an AsyncDbContext
+    db.raw_execute("SELECT 1", &[]).await?;
+    drop(db);
+    println!("{:?}", pool.stats());
+    pool.close(Duration::from_secs(10)).await;
     Ok(())
-})?;
-// Committed on Ok, rolled back on Err
+}
 ```
 
-> **Note:** `save_changes()` (Unit of Work) also runs in a transaction internally.
+`ConnectionPool` has the same settings; `context()` borrows a `DbContext` and `get()`
+the driver's client. Both pools check a connection before handing it out. When it comes
+back they roll back open transactions and reset roles, settings, temporary tables,
+advisory locks and `LISTEN`. A connection whose query was cancelled is replaced.
 
----
+**Prepared statements** are cached per connection, 128 by default, which roughly halves the
+time of short statements ([measurements](docs/benchmarks/0.3.0/README.md)). The cache survives the
+return to the pool and repairs itself after `DISCARD ALL` or a schema change.
+`DbConfig::statement_cache(n)` sets the size and 0 turns it off;
+`pool.stats().statement_cache` counts hits, misses and evictions.
 
-## Database Seeding
+**Timeouts** are settings of `DbConfig`:
 
-Seed initial data using a reusable seeder.
+| Setting | Default | Limits |
+|---|---|---|
+| `connect_timeout` | 10 s | the whole connection attempt |
+| `network_timeout` | 60 s | a peer that vanished (TCP keepalive); not a slow query |
+| `statement_timeout`, `lock_timeout` | none | enforced by the server, for each statement |
 
-### Define a Seeder
+`tokio::time::timeout` around an async call is safe: the pool cancels the query and replaces the
+connection. During a commit it leaves an unknown outcome, like a lost connection.
+
+## TLS
+
+```rust,no_run
+use rustorm::prelude::*;
+
+fn tls() -> OrmResult<DbConfig> {
+    let tls = TlsConfig::with_ca_file("/etc/ssl/db-ca.pem")?; // or TlsConfig::system_roots()
+    Ok(DbConfig::new("db.internal", 5432, "app", "app", "secret").tls(TlsMode::Require(tls)))
+}
+```
+
+There are two modes: disabled (the default) and required. Required always verifies the
+certificate chain, the host name and the expiry date, and never falls back to plain
+text. Use `client_identity` for client certificates. In a connection string, write
+`SslMode=VerifyFull` and optionally `RootCertificate=/path/ca.pem`.
+
+## Relationships
+
+```rust,no_run
+use rustorm::prelude::*;
+
+#[derive(Debug, Clone, Entity)]
+struct User {
+    id: i32,
+    name: String,
+}
+
+#[derive(Debug, Clone, Entity)]
+struct Post {
+    id: i32,
+    #[foreign_key("users", "id")]
+    author_id: i32,
+}
+
+fn relationships(db: &mut DbContext) -> OrmResult<()> {
+    for user in db.set::<User>().query().where_like("name", "A%").include_many::<Post>("author_id")? {
+        println!("{} has {} posts", user.entity.name, user.related.len());
+    }
+    for post in db.set::<Post>().include_one::<User>("author_id").all()? {
+        println!("{:?} by {:?}", post.entity, post.related);
+    }
+    Ok(())
+}
+```
+
+Each call runs two statements, however many rows there are. Keys can have any supported
+hashable type.
+
+## Migrations
+
+```rust,no_run
+use rustorm::prelude::*;
+
+fn migrate(db: &mut DbContext) -> OrmResult<()> {
+    let sql = |text: &str| vec![MigrationOp::RawSql(text.into())];
+    let migrations = [
+        Migration::new(1, "create users", sql("CREATE TABLE users (id int PRIMARY KEY, name text)"))
+            .down(sql("DROP TABLE users"))
+            .allow_raw_sql(), // "I have read it": raw SQL is not inspected
+        Migration::new(
+            2,
+            "index users",
+            vec![
+                // A failed build leaves an invalid index behind.
+                MigrationOp::RawSql("DROP INDEX CONCURRENTLY IF EXISTS users_name".into()),
+                MigrationOp::RawSql("CREATE INDEX CONCURRENTLY users_name ON users (name)".into()),
+            ],
+        )
+        .non_transactional()
+        .allow_raw_sql(),
+    ];
+    for planned in db.migrator().dry_run(&migrations)? {
+        println!("{planned:?}");
+    }
+    for status in db.migrator().status(&migrations)? {
+        println!("{status:?}");
+    }
+    let applied = db.migrator().run(&migrations)?;
+    println!("applied {applied:?}");
+    Ok(())
+}
+```
+
+- Applied migrations are recorded with a checksum. An edited, reordered or unconfirmed
+  migration stops the run before anything is executed. Destructive operations are confirmed with
+  `allow_destructive()`, raw SQL with `allow_raw_sql()`.
+- `dry_run` lists the pending operations with their SQL and risk, and executes nothing.
+- Concurrent runners wait for each other and apply each migration once.
+- For development, `db.migrate(&[User::table_def()])` creates and extends tables from the
+  entities, and corrects nullability, declared defaults and primary keys. It refuses to drop or
+  convert a column; `migration_sql` shows the plan and
+  `migrator().auto_migrate_destructive(..)` carries it out. `ensure_created` creates missing
+  tables only.
+
+Rustorm never migrates by itself. Run migrations as a deployment step.
+
+## Optimistic concurrency
+
+With `#[row_version]`, `update`, `remove_entity` and `save_changes` compare the version
+they read with the stored one. A stale write changes nothing and returns
+`OrmError::Concurrency`. `update_returning` hands back the new version.
+
+## Soft delete and global filters
+
+```rust,no_run
+use rustorm::prelude::*;
+
+#[derive(Debug, Clone, Entity)]
+#[soft_delete]
+struct Note {
+    id: i32,
+    tenant: i32,
+    is_deleted: bool,
+}
+
+fn filters(db: &mut DbContext) -> OrmResult<()> {
+    db.set::<Note>().remove(1)?; // sets is_deleted
+    let with_deleted = db.set::<Note>().with_deleted().to_list()?;
+    db.set::<Note>().restore(1)?;
+    db.set::<Note>().force_remove(1)?;
+
+    db.add_global_filter::<Note>("tenant = 7"); // raw SQL: never build it from user input
+    println!("{} {}", with_deleted.len(), db.set::<Note>().count()?);
+    Ok(())
+}
+```
+
+Global filters apply to reads, included relations, updates and deletes, but not to
+inserts or raw SQL. They are a convenience, not a security boundary: use PostgreSQL's
+row-level security to isolate tenants.
+
+## Logging
+
+`TracingInterceptor` (feature `tracing`) emits the operation, table, duration and row
+count of each statement, never SQL text or values. `PrintLogger` and `SlowQueryLogger`
+print redacted SQL. Implement `QueryInterceptor` for your own, and pass it to
+`add_interceptor` or to the pool builder.
+
+## Errors
 
 ```rust
-struct AppSeeder;
+use rustorm::prelude::*;
 
-impl DbSeeder for AppSeeder {
-    fn seed(ctx: &mut DbContext) -> OrmResult<()> {
-        ctx.set::<User>().add(&User {
-            id: 0,
-            name: "Admin".into(),
-            email: "admin@example.com".into(),
-        })?;
-        ctx.set::<User>().add(&User {
-            id: 0,
-            name: "System".into(),
-            email: "system@example.com".into(),
-        })?;
-        Ok(())
+fn answer(error: &OrmError) -> &'static str {
+    match error.kind() {
+        ErrorKind::UniqueViolation => "already exists",
+        ErrorKind::UnknownCommitOutcome => "check whether it was stored before repeating it",
+        _ if error.is_retryable_transaction() => "run the whole transaction again",
+        _ if error.is_transient() => "try again later",
+        _ => "failed",
     }
 }
 ```
 
-### Run the Seeder
+`Display` and `Debug` leave out PostgreSQL's message and detail, because those contain row
+values. The original is available from `db_error()` and `source()`. Reporters that print
+the whole source chain, such as `anyhow` with `{:?}`, will print it.
 
-```rust
-ctx.seed::<AppSeeder>()?;
-```
-
----
+**Unknown commit outcome.** If the connection fails during `COMMIT`, nobody can tell
+whether the data was stored. Rustorm reports this separately and never retries it. Store
+an operation id in the same transaction and look it up before repeating, as
+[replacement.rs](rustorm/tests/replacement.rs) does.
 
 ## Raw SQL
 
-### Query (returns entities)
-
-```rust
-let users: Vec<User> = ctx.raw_query(
-    "SELECT id, name, email FROM users WHERE name ILIKE $1",
-    &[&"%alice%"],
-)?;
-```
-
-### Execute (returns affected rows)
-
-```rust
-let affected = ctx.raw_execute(
-    "UPDATE users SET email = $1 WHERE id = $2",
-    &[&"new@example.com", &1i32],
-)?;
-```
-
-### Access the Underlying Client
-
-```rust
-let client = ctx.client();
-let rows = client.query("SELECT version()", &[])?;
-```
-
----
-
-## Error Handling
-
-All operations return `OrmResult<T>` (alias for `Result<T, OrmError>`).
-
-### OrmError Variants
-
-| Variant | Description |
-|---|---|
-| `OrmError::Postgres(e)` | Underlying PostgreSQL driver error |
-| `OrmError::Config(msg)` | Configuration / connection string error |
-| `OrmError::NotFound(msg)` | Entity not found (e.g., `single()` on empty result) |
-| `OrmError::Validation(msg)` | Validation failure (e.g., `single()` returns 2+ rows) |
-| `OrmError::Migration(msg)` | Migration error |
-| `OrmError::Concurrency(msg)` | Optimistic concurrency conflict |
-| `OrmError::Unknown(msg)` | Catch-all for unexpected errors |
-
-### Pattern Matching
-
-```rust
-match ctx.set::<User>().find(99) {
-    Ok(Some(user)) => println!("Found: {}", user.name),
-    Ok(None)       => println!("Not found"),
-    Err(OrmError::Postgres(e)) => eprintln!("DB error: {}", e),
-    Err(e)         => eprintln!("Error: {}", e),
-}
-```
-
----
-
-## Full Example
-
-```rust
+```rust,no_run
 use rustorm::prelude::*;
-use std::sync::Arc;
-use std::time::Duration;
 
-// ─── Define Entities ─────────────────────────────
-
-#[derive(Entity, Clone, Debug)]
-#[table("users")]
-struct User {
-    #[primary_key]
-    #[auto_increment]
+#[derive(Debug, Entity)]
+struct Total {
     id: i32,
-    name: String,
-    email: String,
+    total: i64,
 }
 
-#[derive(Entity, Clone, Debug)]
-#[table("posts")]
-struct Post {
-    #[primary_key]
-    #[auto_increment]
-    id: i32,
-    title: String,
-    body: String,
-    #[foreign_key("users", "id")]
-    user_id: i32,
-}
-
-// ─── Seeder ──────────────────────────────────────
-
-struct AppSeeder;
-impl DbSeeder for AppSeeder {
-    fn seed(ctx: &mut DbContext) -> OrmResult<()> {
-        ctx.set::<User>().add(&User { id: 0, name: "Admin".into(), email: "admin@app.com".into() })?;
-        Ok(())
-    }
-}
-
-fn main() -> OrmResult<()> {
-    // Connect
-    let mut ctx = DbContext::connect(
-        "Server=localhost;Port=5432;Database=mydb;Username=postgres;Password=secret"
-    )?;
-
-    // Add interceptors
-    ctx.add_interceptor(Arc::new(PrintLogger));
-    ctx.add_interceptor(Arc::new(SlowQueryLogger { threshold: Duration::from_millis(50) }));
-
-    // Migrate
-    ctx.migrate(&[User::table_def(), Post::table_def()])?;
-
-    // Seed
-    ctx.seed::<AppSeeder>()?;
-
-    // Immediate CRUD
-    let user = User { id: 0, name: "Alice".into(), email: "alice@app.com".into() };
-    ctx.set::<User>().add(&user)?;
-
-    let all_users = ctx.set::<User>().all()?;
-    println!("Users: {:?}", all_users);
-
-    // Query Builder
-    let filtered = ctx.set::<User>().query()
-        .where_like("name", "%Ali%".to_string())
-        .order_by("name")
-        .limit(10)
-        .to_list()?;
-    println!("Filtered: {:?}", filtered);
-
-    // Eager Loading
-    let users_with_posts = ctx.set::<User>().query()
-        .where_gt("id", 0)
-        .include_many::<Post>("user_id")?;
-
-    for item in &users_with_posts {
-        println!("{} has {} posts", item.entity.name, item.related.len());
-    }
-
-    // Unit of Work
-    ctx.add(&User { id: 0, name: "Bob".into(), email: "bob@app.com".into() });
-    ctx.add(&User { id: 0, name: "Carol".into(), email: "carol@app.com".into() });
-    let rows = ctx.save_changes()?;
-    println!("Saved {} changes", rows);
-
-    // Transaction
-    ctx.transaction(|tx| {
-        tx.execute("INSERT INTO users (name, email) VALUES ($1, $2)", &[&"Dave", &"dave@app.com"])?;
-        Ok(())
-    })?;
-
-    // Global Filter
-    ctx.add_global_filter::<Post>("user_id = 1");
-    let posts = ctx.set::<Post>().all()?; // auto-filtered
-    println!("Posts for user 1: {:?}", posts);
-
+fn raw(db: &mut DbContext) -> OrmResult<()> {
+    let sql = "SELECT user_id AS id, count(*) AS total FROM posts WHERE user_id > $1 GROUP BY 1";
+    let totals = db.raw_query::<Total>(sql, &[&10])?;
+    db.raw_execute("DELETE FROM posts WHERE user_id = $1", &[&10])?;
+    println!("{totals:?}");
     Ok(())
 }
 ```
 
----
+`db.client()` returns the driver's client; on the async provider, use `db.client().raw()`.
 
-## Architecture Overview
+## Limitations
 
-```
-rustorm (lib crate)
-├── entity.rs          — Entity trait (core mapping)
-├── dbset.rs           — DbSet<T> (immediate CRUD)
-├── context.rs         — DbContext (central orchestrator)
-├── config.rs          — DbConfig (connection parsing)
-├── error.rs           — OrmError / OrmResult
-├── interceptor.rs     — QueryInterceptor, PrintLogger, SlowQueryLogger
-├── pool.rs            — ConnectionPool, PooledConnection
-├── seed.rs            — DbSeeder trait
-├── query/
-│   ├── builder.rs     — QueryBuilder (LINQ-style)
-│   └── filter.rs      — WhereClause, WhereGroup
-├── tracking/
-│   ├── tracker.rs     — ChangeTracker (Unit of Work)
-│   └── state.rs       — EntityState enum
-├── relation/
-│   ├── types.rs       — Related<T,R>, WithOne<T,R>, ForeignKeyDef
-│   └── include.rs     — IncludeMany, IncludeOne (eager loading)
-└── migration/
-    ├── schema.rs      — TableDef, ColumnDef, ForeignKeyConstraint
-    ├── diff.rs        — Schema diffing
-    ├── operations.rs  — MigrationOp enum
-    └── migrator.rs    — Migrator (apply, preview, history)
+- Proxies that pool transactions, such as PgBouncer in that mode, are not supported. Session
+  pooling works.
+- No composite primary keys, many-to-many helper, identity map or automatic change detection.
+- The schema comparison ignores indexes, `UNIQUE` and `CHECK` constraints, constraints over several
+  columns, and defaults that only the database has. Use versioned migrations for these.
+- A blocking pool opens `min_connections` once, in `build`; it has no background thread.
+- On an async context that did not come from a pool, a dropped query keeps running on the
+  server, and the next call waits for it.
+- A blocking call has no strict overall time limit. `statement_timeout` limits the server's work,
+  `network_timeout` detects a vanished peer. `db.client().cancel_token()` cancels a running query from
+  another thread, but over TLS you have to supply the driver's connector yourself.
 
-rustorm-macros (proc-macro crate)
-└── lib.rs             — #[derive(Entity)] macro
-```
+## More documentation
+
+[Architecture](docs/architecture/README.md) · [Decisions](docs/decisions) ·
+[Upgrading from 0.2](docs/migration-guides/0.2-to-0.3.md) · [Testing](docs/testing/README.md) ·
+[Benchmarks](docs/benchmarks/README.md) · [Changelog](CHANGELOG.md) ·
+[Contributing](CONTRIBUTING.md) · [Security](SECURITY.md)
 
 ## License
 

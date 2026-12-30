@@ -1,251 +1,221 @@
-use postgres::Client;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::marker::PhantomData;
+use tokio_postgres::types::ToSql;
+use tokio_postgres::Row;
 
 use super::types::{Related, WithOne};
+use crate::driver::{DefaultClient, Driver, OwnedParam, Param};
 use crate::entity::Entity;
-use crate::error::OrmResult;
+use crate::error::{OrmError, OrmResult};
+use crate::interceptor::{param_refs, Scope};
+use crate::query::builder::QueryBuilder;
+use crate::query::filter::Cond;
+use crate::sql::{ident_parts, quote_ident, quoted_columns, where_sql, MAX_PARAMS};
 
-/// Eager-loads a one-to-many relationship.
-///
-/// The FK column is on the **child** table (R) and points to the parent's (T) primary key.
-///
-/// Created via `DbSet::include_many::<R>("fk_column")`.
-///
-/// # Example
-/// ```ignore
-/// // User (parent) has many Posts (child) via posts.user_id
-/// let result = ctx.set::<User>()
-///     .include_many::<Post>("user_id")
-///     .all()?;
-/// ```
-pub struct IncludeMany<'a, T: Entity, R: Entity> {
-    client: &'a mut Client,
-    fk_column: String,
-    _t: PhantomData<T>,
-    _r: PhantomData<R>,
+/// Alias of the key column added to eager-loading queries.
+const KEY: &str = "__rustorm_key";
+
+/// `T`'s columns followed by `key` as text, so any key type can be grouped.
+pub(crate) fn keyed_columns<T: Entity>(key: &str) -> OrmResult<String> {
+    Ok(format!(
+        "{}, {}::text AS \"{KEY}\"",
+        quoted_columns(T::columns())?,
+        quote_ident(key)?
+    ))
 }
 
-impl<'a, T: Entity, R: Entity> IncludeMany<'a, T, R> {
-    pub(crate) fn new(client: &'a mut Client, fk_column: &str) -> Self {
-        IncludeMany {
-            client,
-            fk_column: fk_column.to_string(),
-            _t: PhantomData,
-            _r: PhantomData,
-        }
+pub(crate) fn split_rows<T: Entity>(rows: &[Row]) -> OrmResult<(Vec<T>, Vec<Option<String>>)> {
+    let entities: OrmResult<Vec<T>> = rows.iter().map(T::try_from_row).collect();
+    let keys: Result<Vec<_>, _> = rows.iter().map(|r| r.try_get(KEY)).collect();
+    Ok((entities?, keys?))
+}
+
+/// Load the `R` rows whose `column` equals one of `keys`, including the key as text.
+async fn load_by_key<R: Entity, C: Driver>(
+    client: &mut C,
+    scope: &Scope,
+    column: &str,
+    keys: &[Param<'_>],
+) -> OrmResult<Vec<Row>> {
+    // `with_deleted()` on the parent does not reveal deleted related rows.
+    let scope = Scope {
+        include_deleted: false,
+        ..scope.clone()
+    };
+    let mut found = Vec::new();
+    for chunk in keys.chunks(MAX_PARAMS) {
+        let placeholders: Vec<String> = (1..=chunk.len()).map(|i| format!("${i}")).collect();
+        let mut conditions = vec![format!(
+            "{} IN ({})",
+            quote_ident(column)?,
+            placeholders.join(", ")
+        )];
+        conditions.extend(scope.read_filters::<R>()?);
+        let sql = format!(
+            "SELECT {} FROM {}{}",
+            keyed_columns::<R>(column)?,
+            quote_ident(R::table_name())?,
+            where_sql(&conditions)
+        );
+        let table = Some(R::table_name());
+        found.extend(scope.query(client, "SELECT", table, &sql, chunk).await?);
     }
+    Ok(found)
+}
 
-    /// Load all parent entities with their related children.
-    ///
-    /// Executes two queries:
-    /// 1. `SELECT * FROM parents`
-    /// 2. `SELECT * FROM children WHERE fk = ANY(parent_pks)`
-    ///
-    /// Then groups children by their FK value.
-    pub fn all(&mut self) -> OrmResult<Vec<Related<T, R>>> {
-        let parent_sql = format!(
-            "SELECT {} FROM {}",
-            T::columns().join(", "),
-            T::table_name()
-        );
-        let parent_rows = self.client.query(&parent_sql, &[])?;
-        if parent_rows.is_empty() {
-            return Ok(Vec::new());
-        }
+pub(crate) async fn attach_many<T: Entity, R: Entity, C: Driver>(
+    client: &mut C,
+    scope: &Scope,
+    parents: Vec<T>,
+    keys: Vec<Option<String>>,
+    fk: &str,
+) -> OrmResult<Vec<Related<T, R>>> {
+    let owned: Vec<OwnedParam> = parents
+        .iter()
+        .map(Entity::primary_key_value_owned)
+        .collect();
+    let rows = load_by_key::<R, C>(client, scope, fk, &param_refs(&owned)).await?;
+    let (children, child_keys) = split_rows::<R>(&rows)?;
+    let mut groups: HashMap<Option<String>, Vec<R>> = HashMap::new();
+    for (key, child) in child_keys.into_iter().zip(children) {
+        groups.entry(key).or_default().push(child);
+    }
+    Ok(parents
+        .into_iter()
+        .zip(keys)
+        .map(|(entity, key)| Related {
+            entity,
+            related: groups.remove(&key).unwrap_or_default(),
+        })
+        .collect())
+}
 
-        let pk_col = T::primary_key();
-        let parent_ids: Vec<i32> = parent_rows.iter().map(|r| r.get(pk_col)).collect();
-
-        let child_sql = format!(
-            "SELECT {} FROM {} WHERE {} = ANY($1)",
-            R::columns().join(", "),
-            R::table_name(),
-            self.fk_column
-        );
-        let child_rows = self.client.query(&child_sql, &[&parent_ids])?;
-
-        let fk_col = self.fk_column.as_str();
-        let mut groups: HashMap<i32, Vec<R>> = HashMap::new();
-        for row in &child_rows {
-            let fk: i32 = row.get(fk_col);
-            groups.entry(fk).or_default().push(R::from_row(row));
-        }
-
-        Ok(parent_rows
+pub(crate) async fn attach_one<T: Entity, R: Entity, C: Driver>(
+    client: &mut C,
+    scope: &Scope,
+    parents: Vec<T>,
+    keys: Vec<Option<String>>,
+    fk: &str,
+) -> OrmResult<Vec<WithOne<T, R>>> {
+    let wanted = ident_parts(fk)?;
+    let index = T::columns()
+        .iter()
+        .position(|c| ident_parts(c).is_ok_and(|parts| parts == wanted))
+        .ok_or_else(|| OrmError::Validation(format!("{} has no column {fk:?}", T::table_name())))?;
+    let rows = {
+        let mut seen = HashSet::new();
+        let params: Vec<Param<'_>> = parents
             .iter()
-            .map(|row| {
-                let pk: i32 = row.get(pk_col);
-                Related {
-                    entity: T::from_row(row),
-                    related: groups.remove(&pk).unwrap_or_default(),
-                }
-            })
-            .collect())
-    }
-
-    /// Load a single parent by primary key with its related children.
-    pub fn find(&mut self, id: i32) -> OrmResult<Option<Related<T, R>>> {
-        let parent_sql = format!(
-            "SELECT {} FROM {} WHERE {} = $1",
-            T::columns().join(", "),
-            T::table_name(),
-            T::primary_key()
-        );
-        let parent_rows = self.client.query(&parent_sql, &[&id])?;
-        let parent_row = match parent_rows.first() {
-            Some(row) => row,
-            None => return Ok(None),
-        };
-
-        let child_sql = format!(
-            "SELECT {} FROM {} WHERE {} = $1",
-            R::columns().join(", "),
-            R::table_name(),
-            self.fk_column
-        );
-        let child_rows = self.client.query(&child_sql, &[&id])?;
-
-        Ok(Some(Related {
-            entity: T::from_row(parent_row),
-            related: child_rows.iter().map(R::from_row).collect(),
-        }))
-    }
-}
-
-/// Eager-loads a many-to-one or one-to-one relationship.
-///
-/// The FK column is on the **parent** table (T) and points to the related entity's (R) primary key.
-///
-/// Created via `DbSet::include_one::<R>("fk_column")`.
-///
-/// # Example
-/// ```ignore
-/// // Post (parent) belongs to User (related) via posts.user_id
-/// let result = ctx.set::<Post>()
-///     .include_one::<User>("user_id")
-///     .all()?;
-/// ```
-pub struct IncludeOne<'a, T: Entity, R: Entity> {
-    client: &'a mut Client,
-    fk_column: String,
-    _t: PhantomData<T>,
-    _r: PhantomData<R>,
-}
-
-impl<'a, T: Entity, R: Entity> IncludeOne<'a, T, R> {
-    pub(crate) fn new(client: &'a mut Client, fk_column: &str) -> Self {
-        IncludeOne {
-            client,
-            fk_column: fk_column.to_string(),
-            _t: PhantomData,
-            _r: PhantomData,
-        }
-    }
-
-    /// Load all parent entities with their single related entity.
-    ///
-    /// Executes two queries:
-    /// 1. `SELECT * FROM parents`
-    /// 2. `SELECT * FROM related WHERE pk = ANY(unique_fk_values)`
-    ///
-    /// Handles nullable FKs — if the FK is NULL, `related` will be `None`.
-    pub fn all(&mut self) -> OrmResult<Vec<WithOne<T, R>>> {
-        let parent_sql = format!(
-            "SELECT {} FROM {}",
-            T::columns().join(", "),
-            T::table_name()
-        );
-        let parent_rows = self.client.query(&parent_sql, &[])?;
-        if parent_rows.is_empty() {
-            return Ok(Vec::new());
-        }
-
-        let fk_col = self.fk_column.as_str();
-        let fk_values: Vec<Option<i32>> = parent_rows.iter().map(|r| r.get(fk_col)).collect();
-
-        let unique_fks: Vec<i32> = {
-            let mut seen = std::collections::HashSet::new();
-            fk_values
-                .iter()
-                .filter_map(|v| *v)
-                .filter(|v| seen.insert(*v))
-                .collect()
-        };
-
-        if unique_fks.is_empty() {
-            return Ok(parent_rows
-                .iter()
-                .map(|row| WithOne {
-                    entity: T::from_row(row),
-                    related: None,
-                })
-                .collect());
-        }
-
-        let related_sql = format!(
-            "SELECT {} FROM {} WHERE {} = ANY($1)",
-            R::columns().join(", "),
-            R::table_name(),
-            R::primary_key()
-        );
-        let related_rows = self.client.query(&related_sql, &[&unique_fks])?;
-
-        let rel_pk = R::primary_key();
-        let related_map: HashMap<i32, usize> = related_rows
-            .iter()
-            .enumerate()
-            .map(|(i, r)| (r.get::<_, i32>(rel_pk), i))
+            .zip(&keys)
+            .filter(|(_, key)| key.as_ref().is_some_and(|k| seen.insert(k)))
+            .map(|(parent, _)| parent.to_params()[index])
             .collect();
-
-        Ok(parent_rows
-            .iter()
-            .zip(fk_values.iter())
-            .map(|(row, fk)| {
-                let related = fk.and_then(|fk_val| {
-                    related_map
-                        .get(&fk_val)
-                        .map(|&idx| R::from_row(&related_rows[idx]))
-                });
-                WithOne {
-                    entity: T::from_row(row),
-                    related,
-                }
+        load_by_key::<R, C>(client, scope, R::primary_key(), &params).await?
+    };
+    let mut by_key: HashMap<Option<String>, &Row> = HashMap::new();
+    for row in &rows {
+        by_key.insert(row.try_get(KEY)?, row);
+    }
+    parents
+        .into_iter()
+        .zip(keys)
+        .map(|(entity, key)| {
+            // Parents can share a related row and `R` need not be `Clone`: decode per parent.
+            let related = by_key.get(&key).map(|row| R::try_from_row(row));
+            Ok(WithOne {
+                entity,
+                related: related.transpose()?,
             })
-            .collect())
-    }
-
-    /// Load a single parent by primary key with its related entity.
-    pub fn find(&mut self, id: i32) -> OrmResult<Option<WithOne<T, R>>> {
-        let parent_sql = format!(
-            "SELECT {} FROM {} WHERE {} = $1",
-            T::columns().join(", "),
-            T::table_name(),
-            T::primary_key()
-        );
-        let parent_rows = self.client.query(&parent_sql, &[&id])?;
-        let parent_row = match parent_rows.first() {
-            Some(row) => row,
-            None => return Ok(None),
-        };
-
-        let fk_val: Option<i32> = parent_row.get(self.fk_column.as_str());
-        let related = if let Some(fk) = fk_val {
-            let related_sql = format!(
-                "SELECT {} FROM {} WHERE {} = $1",
-                R::columns().join(", "),
-                R::table_name(),
-                R::primary_key()
-            );
-            let related_rows = self.client.query(&related_sql, &[&fk])?;
-            related_rows.first().map(R::from_row)
-        } else {
-            None
-        };
-
-        Ok(Some(WithOne {
-            entity: T::from_row(parent_row),
-            related,
-        }))
-    }
+        })
+        .collect()
 }
+
+macro_rules! include_struct {
+    ($(#[$doc:meta])* $name:ident) => {
+        $(#[$doc])*
+        pub struct $name<'a, T: Entity, R: Entity, C: Driver = DefaultClient> {
+            client: &'a mut C,
+            scope: Scope,
+            fk_column: String,
+            _marker: PhantomData<fn() -> (T, R)>,
+        }
+
+        impl<'a, T: Entity, R: Entity, C: Driver> $name<'a, T, R, C> {
+            pub(crate) fn new(client: &'a mut C, scope: Scope, fk_column: &str) -> Self {
+                $name {
+                    client,
+                    scope,
+                    fk_column: fk_column.into(),
+                    _marker: PhantomData,
+                }
+            }
+
+            fn query(&mut self) -> QueryBuilder<'_, T, C> {
+                QueryBuilder::new(self.client, self.scope.clone())
+            }
+
+            fn by_id<K: ToSql + Sync + Send + 'static>(&mut self, id: K) -> QueryBuilder<'_, T, C> {
+                self.query().push(Cond::Compare {
+                    column: T::primary_key().into(),
+                    op: "=",
+                    value: Box::new(id),
+                })
+            }
+        }
+    };
+}
+
+include_struct! {
+    /// Eager-loads a one-to-many relationship.
+    ///
+    /// The foreign key is on the child table `R` and references `T`'s primary key.
+    /// Global and soft-delete filters apply to both sides. Two queries run in
+    /// total, however many parents there are.
+    IncludeMany
+}
+include_struct! {
+    /// Eager-loads a many-to-one or one-to-one relationship.
+    ///
+    /// The foreign key is on `T` and references `R`'s primary key. `related` is
+    /// `None` when the key is NULL or the related row is hidden by a filter.
+    IncludeOne
+}
+
+macro_rules! include_api {
+    ($client:ty, [$($async:tt)?], $wait:ident) => {
+        impl<T: Entity, R: Entity> IncludeMany<'_, T, R, $client> {
+            /// Load all parents with their children.
+            pub $($async)? fn all(&mut self) -> OrmResult<Vec<Related<T, R>>> {
+                let fk = self.fk_column.clone();
+                crate::driver::$wait!(self.query().do_include_many(&fk))
+            }
+
+            /// Load one parent by primary key with its children.
+            pub $($async)? fn find<K: ToSql + Sync + Send + 'static>(
+                &mut self,
+                id: K,
+            ) -> OrmResult<Option<Related<T, R>>> {
+                let fk = self.fk_column.clone();
+                Ok(crate::driver::$wait!(self.by_id(id).do_include_many(&fk))?.pop())
+            }
+        }
+
+        impl<T: Entity, R: Entity> IncludeOne<'_, T, R, $client> {
+            /// Load all parents with the entity each one references.
+            pub $($async)? fn all(&mut self) -> OrmResult<Vec<WithOne<T, R>>> {
+                let fk = self.fk_column.clone();
+                crate::driver::$wait!(self.query().do_include_one(&fk))
+            }
+
+            /// Load one parent by primary key with the entity it references.
+            pub $($async)? fn find<K: ToSql + Sync + Send + 'static>(
+                &mut self,
+                id: K,
+            ) -> OrmResult<Option<WithOne<T, R>>> {
+                let fk = self.fk_column.clone();
+                Ok(crate::driver::$wait!(self.by_id(id).do_include_one(&fk))?.pop())
+            }
+        }
+    };
+}
+crate::driver::for_each_provider!(include_api);

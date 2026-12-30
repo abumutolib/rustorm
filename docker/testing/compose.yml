@@ -1,0 +1,68 @@
+# Disposable PostgreSQL servers and a Linux test runner. Started by scripts/test-linux.*.
+#
+# No port is published and the database network has no route out, so nothing here can be
+# reached from, or reach, anything else. Data lives in memory.
+name: rustorm-testing
+
+x-postgres: &postgres
+  image: postgres:${PG_MAJOR:-16}-alpine
+  environment: &credentials
+    POSTGRES_USER: rustorm_test
+    POSTGRES_DB: rustorm_test
+    # Not a secret: it protects an empty database on a private network for a few minutes.
+    POSTGRES_PASSWORD: disposable
+  tmpfs: [/var/lib/postgresql]
+  healthcheck:
+    test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "rustorm_test"]
+    interval: 1s
+    timeout: 5s
+    retries: 60
+
+services:
+  postgres:
+    <<: *postgres
+    command: ["postgres", "-c", "config_file=/etc/rustorm/plain.conf"]
+    volumes: ["./postgres:/etc/rustorm:ro"]
+    networks: [database]
+
+  certificates:
+    image: rustorm-testing
+    build: &build
+      context: .
+      args:
+        RUST_VERSION: ${RUST_VERSION:-1.98}
+        PG_MAJOR: ${PG_MAJOR:-16}
+        DENY_SHA256: f035cdae94653ba549241b4ef9e442b35649e9f7f5c1ee462381571763a9ff8c
+    entrypoint: ["/bin/sh", "/tls/generate.sh", "/certificates"]
+    volumes: ["./tls:/tls:ro", "certificates:/certificates"]
+    networks: [database]
+
+  # Accepts TLS only. Reachable under its certificate's name and under another one.
+  postgres-tls:
+    <<: *postgres
+    command: ["postgres", "-c", "config_file=/etc/rustorm/tls.conf"]
+    volumes: ["./postgres:/etc/rustorm:ro", "certificates:/certificates:ro"]
+    depends_on: { certificates: { condition: service_completed_successfully } }
+    networks: { database: { aliases: [other-name] } }
+
+  tests:
+    image: rustorm-testing
+    build: *build
+    environment:
+      RUSTORM_TEST_SERVER: Host=postgres;Database=rustorm_test;Username=rustorm_test;Password=disposable
+      RUSTORM_EXAMPLE_DB: Host=postgres;Database=rustorm_test;Username=rustorm_test;Password=disposable
+      RUSTORM_TEST_TLS_SERVER: Host=postgres-tls;Database=rustorm_test;Username=rustorm_test;Password=disposable;SslMode=VerifyFull
+      RUSTORM_SOAK: ${RUSTORM_SOAK:-short}
+    volumes: ["../..:/workspace:ro", "certificates:/certificates:ro", "cache:/cache"]
+    depends_on:
+      postgres: { condition: service_healthy }
+      postgres-tls: { condition: service_healthy }
+    # Downloads crates through `default`; reaches the databases through `database`.
+    networks: [default, database]
+
+networks:
+  database: { internal: true }
+
+volumes:
+  certificates:
+  cache:

@@ -1,733 +1,722 @@
-use postgres::types::ToSql;
-use postgres::Client;
-use std::collections::HashMap;
 use std::marker::PhantomData;
-use std::sync::Arc;
+use tokio_postgres::types::{FromSqlOwned, ToSql};
 
+use super::column::{IntoOrder, Order};
+use super::filter::{Cond, Filter};
+use crate::driver::{DefaultClient, Driver, OwnedParam};
 use crate::entity::Entity;
-use crate::error::OrmResult;
-use crate::interceptor::{self, QueryInterceptor};
-use crate::query::filter::{WhereClause, WhereGroup};
+use crate::error::{OrmError, OrmResult};
+use crate::interceptor::{param_refs, Scope};
+use crate::relation::include;
 use crate::relation::types::{Related, WithOne};
-
-type QueryExecutionParts<'a> = (
-    String,
-    Vec<Box<dyn ToSql + Sync + Send>>,
-    Vec<Arc<dyn QueryInterceptor>>,
-    &'a mut Client,
-);
+use crate::sql::{delete_head, quote_ident, quoted_columns, where_sql, DeleteMode, Op};
 
 /// Sort direction for ORDER BY clauses.
-#[derive(Clone)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SortOrder {
     Asc,
     Desc,
 }
 
-/// A fluent, chainable query builder — inspired by LINQ.
-///
-/// Obtained via `DbSet::query()` or `DbContext::set::<T>().query()`.
-///
-/// # Example
-/// ```ignore
-/// let users = ctx.set::<User>().query()
-///     .where_eq("name", "Alice")
-///     .where_gt("age", 18)
-///     .order_by("name", SortOrder::Asc)
-///     .limit(10)
-///     .offset(20)
-///     .to_list()?;
-/// ```
-pub struct QueryBuilder<'a, T: Entity> {
-    client: &'a mut Client,
-    where_groups: Vec<WhereGroup>,
-    raw_filters: Vec<String>,
-    interceptors: Vec<Arc<dyn QueryInterceptor>>,
-    order_clauses: Vec<(String, SortOrder)>,
-    limit_val: Option<i64>,
-    offset_val: Option<i64>,
-    _marker: PhantomData<T>,
+#[derive(Clone, Copy, PartialEq)]
+enum LockWait {
+    Block,
+    NoWait,
+    SkipLocked,
 }
 
-impl<'a, T: Entity> QueryBuilder<'a, T> {
-    pub(crate) fn with_filters(
-        client: &'a mut Client,
-        raw_filters: Vec<String>,
-        interceptors: Vec<Arc<dyn QueryInterceptor>>,
-    ) -> Self {
+/// A fluent, chainable query builder — inspired by LINQ.
+///
+/// Obtained via `DbSet::query()`. Values are always bound as parameters. Column
+/// names are validated and quoted, so a name that is not a plain identifier
+/// makes the query fail with [`OrmError::Validation`] instead of reaching the
+/// server; use [`where_raw`](Self::where_raw) for expressions.
+///
+/// Terminal methods (`to_list`, `first`, …) are blocking on a [`DbContext`] and
+/// `async` on an `AsyncDbContext`; everything else is identical.
+///
+/// ```no_run
+/// # use rustorm::prelude::*;
+/// # #[derive(Entity)] struct User { #[primary_key] id: i32, name: String, age: i32 }
+/// # #[cfg(feature = "sync")]
+/// # fn run(ctx: &mut DbContext) -> OrmResult<()> {
+/// let users = ctx.set::<User>().query()
+///     .where_eq("name", "Alice")
+///     .filter(User::AGE.gt(18))
+///     .order_by(User::NAME.desc())
+///     .limit(10)
+///     .to_list()?;
+/// # Ok(()) }
+/// ```
+///
+/// [`DbContext`]: crate::DbContext
+#[must_use = "a query does nothing until a terminal method runs it"]
+pub struct QueryBuilder<'a, T: Entity, C: Driver = DefaultClient> {
+    client: &'a mut C,
+    scope: Scope,
+    conds: Vec<Cond>,
+    orders: Vec<Order>,
+    limit: Option<i64>,
+    offset: Option<i64>,
+    distinct: bool,
+    lock: Option<&'static str>,
+    lock_wait: Option<LockWait>,
+    _marker: PhantomData<fn() -> T>,
+}
+
+macro_rules! compare_methods {
+    ($($(#[$doc:meta])* $name:ident => $op:literal),* $(,)?) => {$(
+        $(#[$doc])*
+        pub fn $name<V: ToSql + Sync + Send + 'static>(self, column: &str, value: V) -> Self {
+            self.push(Cond::Compare { column: column.into(), op: $op, value: Box::new(value) })
+        }
+    )*};
+}
+
+/// Conditions available on both `QueryBuilder` and `OrBuilder`.
+macro_rules! where_methods {
+    () => {
+        compare_methods! {
+            /// `column = value`. Comparing with `None` never matches; use `where_null`.
+            where_eq => "=",
+            /// `column <> value`. Rows where the column is NULL do not match.
+            where_neq => "<>",
+            /// `column > value`
+            where_gt => ">",
+            /// `column >= value`
+            where_gte => ">=",
+            /// `column < value`
+            where_lt => "<",
+            /// `column <= value`
+            where_lte => "<=",
+        }
+
+        /// `column LIKE pattern`. Escape user input with
+        /// [`escape_like`](crate::sql::escape_like).
+        pub fn where_like(self, column: &str, pattern: impl Into<String>) -> Self {
+            self.push(Cond::Compare {
+                column: column.into(),
+                op: "LIKE",
+                value: Box::new(pattern.into()),
+            })
+        }
+
+        /// `column ILIKE pattern` (case-insensitive LIKE, PostgreSQL extension)
+        pub fn where_ilike(self, column: &str, pattern: impl Into<String>) -> Self {
+            self.push(Cond::Compare {
+                column: column.into(),
+                op: "ILIKE",
+                value: Box::new(pattern.into()),
+            })
+        }
+
+        /// `column IS NULL`
+        pub fn where_null(self, column: &str) -> Self {
+            self.push(Cond::Null {
+                column: column.into(),
+                negate: false,
+            })
+        }
+
+        /// `column IS NOT NULL`
+        pub fn where_not_null(self, column: &str) -> Self {
+            self.push(Cond::Null {
+                column: column.into(),
+                negate: true,
+            })
+        }
+
+        /// `column` equals any of `values`. An empty list matches nothing.
+        pub fn where_in<V: ToSql + Sync + Send + 'static>(
+            self,
+            column: &str,
+            values: Vec<V>,
+        ) -> Self {
+            self.push(Cond::In {
+                column: column.into(),
+                negate: false,
+                values: Box::new(values),
+            })
+        }
+
+        /// `column` differs from all `values`. An empty list matches everything;
+        /// NULL columns never match a non-empty list.
+        pub fn where_not_in<V: ToSql + Sync + Send + 'static>(
+            self,
+            column: &str,
+            values: Vec<V>,
+        ) -> Self {
+            self.push(Cond::In {
+                column: column.into(),
+                negate: true,
+                values: Box::new(values),
+            })
+        }
+
+        /// `low <= column <= high`
+        pub fn where_between<V: ToSql + Sync + Send + Clone + 'static>(
+            self,
+            column: &str,
+            low: V,
+            high: V,
+        ) -> Self {
+            let bound = |op, value: V| Cond::Compare {
+                column: column.into(),
+                op,
+                value: Box::new(value),
+            };
+            let items = vec![bound(">=", low), bound("<=", high)];
+            self.push(Cond::Group { any: false, items })
+        }
+
+        /// A typed condition, e.g. `User::ID.eq(7)`.
+        pub fn filter(self, filter: Filter) -> Self {
+            self.push(filter.0)
+        }
+
+        /// A **trusted** SQL condition; `$1..$n` refer to `params`.
+        ///
+        /// Never build `sql` from user input: pass values through `params`.
+        pub fn where_raw(self, sql: &str, params: Vec<OwnedParam>) -> Self {
+            self.push(Cond::Raw {
+                sql: sql.into(),
+                params,
+            })
+        }
+
+        /// Group conditions with OR logic: `(status = $1 OR role = $2)`.
+        pub fn or(self, f: impl FnOnce(OrBuilder) -> OrBuilder) -> Self {
+            let items = f(OrBuilder { conds: Vec::new() }).conds;
+            if items.is_empty() {
+                return self;
+            }
+            self.push(Cond::Group { any: true, items })
+        }
+
+        /// Group conditions with AND logic, for nesting inside [`or`](Self::or).
+        pub fn and(self, f: impl FnOnce(OrBuilder) -> OrBuilder) -> Self {
+            let items = f(OrBuilder { conds: Vec::new() }).conds;
+            if items.is_empty() {
+                return self;
+            }
+            self.push(Cond::Group { any: false, items })
+        }
+    };
+}
+
+/// Collects the conditions of one `or(..)` / `and(..)` group.
+pub struct OrBuilder {
+    conds: Vec<Cond>,
+}
+
+impl OrBuilder {
+    fn push(mut self, cond: Cond) -> Self {
+        self.conds.push(cond);
+        self
+    }
+    where_methods!();
+}
+
+/// Assignments for [`QueryBuilder::update`].
+#[derive(Default)]
+pub struct SetBuilder {
+    values: Vec<(String, OwnedParam)>,
+}
+
+impl SetBuilder {
+    /// `column = value`
+    pub fn set<V: ToSql + Sync + Send + 'static>(mut self, column: &str, value: V) -> Self {
+        self.values.push((column.into(), Box::new(value)));
+        self
+    }
+}
+
+impl<'a, T: Entity, C: Driver> QueryBuilder<'a, T, C> {
+    pub(crate) fn new(client: &'a mut C, scope: Scope) -> Self {
         QueryBuilder {
             client,
-            where_groups: Vec::new(),
-            raw_filters,
-            interceptors,
-            order_clauses: Vec::new(),
-            limit_val: None,
-            offset_val: None,
+            scope,
+            conds: Vec::new(),
+            orders: Vec::new(),
+            limit: None,
+            offset: None,
+            distinct: false,
+            lock: None,
+            lock_wait: None,
             _marker: PhantomData,
         }
     }
 
-    // ─── WHERE Filters ───────────────────────────────────────────
-
-    /// WHERE column = value
-    pub fn where_eq<V: ToSql + Sync + Send + 'static>(mut self, column: &str, value: V) -> Self {
-        self.where_groups.push(WhereGroup::Clause(WhereClause {
-            sql: format!("{} = {{}}", column),
-            value: Box::new(value),
-        }));
+    pub(crate) fn push(mut self, cond: Cond) -> Self {
+        self.conds.push(cond);
         self
     }
 
-    /// WHERE column != value
-    pub fn where_neq<V: ToSql + Sync + Send + 'static>(mut self, column: &str, value: V) -> Self {
-        self.where_groups.push(WhereGroup::Clause(WhereClause {
-            sql: format!("{} != {{}}", column),
-            value: Box::new(value),
-        }));
+    where_methods!();
+
+    // ─── Shape ───────────────────────────────────────────────────
+
+    /// Append an ORDER BY term: a column name (ascending), `User::NAME` or `User::NAME.desc()`.
+    pub fn order_by(mut self, order: impl IntoOrder) -> Self {
+        self.orders.push(order.into_order());
         self
     }
 
-    /// WHERE column > value
-    pub fn where_gt<V: ToSql + Sync + Send + 'static>(mut self, column: &str, value: V) -> Self {
-        self.where_groups.push(WhereGroup::Clause(WhereClause {
-            sql: format!("{} > {{}}", column),
-            value: Box::new(value),
-        }));
-        self
-    }
-
-    /// WHERE column >= value
-    pub fn where_gte<V: ToSql + Sync + Send + 'static>(mut self, column: &str, value: V) -> Self {
-        self.where_groups.push(WhereGroup::Clause(WhereClause {
-            sql: format!("{} >= {{}}", column),
-            value: Box::new(value),
-        }));
-        self
-    }
-
-    /// WHERE column < value
-    pub fn where_lt<V: ToSql + Sync + Send + 'static>(mut self, column: &str, value: V) -> Self {
-        self.where_groups.push(WhereGroup::Clause(WhereClause {
-            sql: format!("{} < {{}}", column),
-            value: Box::new(value),
-        }));
-        self
-    }
-
-    /// WHERE column <= value
-    pub fn where_lte<V: ToSql + Sync + Send + 'static>(mut self, column: &str, value: V) -> Self {
-        self.where_groups.push(WhereGroup::Clause(WhereClause {
-            sql: format!("{} <= {{}}", column),
-            value: Box::new(value),
-        }));
-        self
-    }
-
-    /// WHERE column LIKE pattern (e.g., "%alice%")
-    pub fn where_like(mut self, column: &str, pattern: String) -> Self {
-        self.where_groups.push(WhereGroup::Clause(WhereClause {
-            sql: format!("{} LIKE {{}}", column),
-            value: Box::new(pattern),
-        }));
-        self
-    }
-
-    /// WHERE column ILIKE pattern (case-insensitive LIKE, PostgreSQL extension)
-    pub fn where_ilike(mut self, column: &str, pattern: String) -> Self {
-        self.where_groups.push(WhereGroup::Clause(WhereClause {
-            sql: format!("{} ILIKE {{}}", column),
-            value: Box::new(pattern),
-        }));
-        self
-    }
-
-    /// WHERE column IS NULL
-    pub fn where_null(mut self, column: &str) -> Self {
-        // IS NULL doesn't need a parameter, but we need a consistent structure.
-        // We use a dummy bool value that won't be collected.
-        self.where_groups.push(WhereGroup::Clause(WhereClause {
-            sql: format!("{} IS NULL", column),
-            value: Box::new(IsNullMarker),
-        }));
-        self
-    }
-
-    /// WHERE column IS NOT NULL
-    pub fn where_not_null(mut self, column: &str) -> Self {
-        self.where_groups.push(WhereGroup::Clause(WhereClause {
-            sql: format!("{} IS NOT NULL", column),
-            value: Box::new(IsNullMarker),
-        }));
-        self
-    }
-
-    /// WHERE column BETWEEN low AND high
-    pub fn where_between<V: ToSql + Sync + Send + Clone + 'static>(
-        mut self,
-        column: &str,
-        low: V,
-        high: V,
-    ) -> Self {
-        self.where_groups.push(WhereGroup::Clause(WhereClause {
-            sql: format!("{} >= {{}}", column),
-            value: Box::new(low),
-        }));
-        self.where_groups.push(WhereGroup::Clause(WhereClause {
-            sql: format!("{} <= {{}}", column),
-            value: Box::new(high),
-        }));
-        self
-    }
-
-    /// Group conditions with OR logic.
-    ///
-    /// ```ignore
-    /// .or(|q| q.where_eq("status", "active").where_eq("role", "admin"))
-    /// ```
-    /// Produces: `(status = $1 OR role = $2)`
-    pub fn or<F>(mut self, f: F) -> Self
-    where
-        F: FnOnce(OrBuilder) -> OrBuilder,
-    {
-        let or_builder = f(OrBuilder::new());
-        if !or_builder.clauses.is_empty() {
-            self.where_groups.push(WhereGroup::Or(
-                or_builder
-                    .clauses
-                    .into_iter()
-                    .map(WhereGroup::Clause)
-                    .collect(),
-            ));
-        }
-        self
-    }
-
-    // ─── ORDER BY ────────────────────────────────────────────────
-
-    /// ORDER BY column ASC
-    pub fn order_by(mut self, column: &str) -> Self {
-        self.order_clauses
-            .push((column.to_string(), SortOrder::Asc));
-        self
-    }
-
-    /// ORDER BY column DESC
-    pub fn order_by_desc(mut self, column: &str) -> Self {
-        self.order_clauses
-            .push((column.to_string(), SortOrder::Desc));
-        self
-    }
-
-    // ─── LIMIT / OFFSET ─────────────────────────────────────────
-
-    /// LIMIT N
-    pub fn limit(mut self, n: i64) -> Self {
-        self.limit_val = Some(n);
-        self
-    }
-
-    /// OFFSET N
-    pub fn offset(mut self, n: i64) -> Self {
-        self.offset_val = Some(n);
-        self
-    }
-
-    /// Shorthand for LIMIT + OFFSET pagination.
-    /// Page numbers are 1-based.
-    pub fn paginate(self, page: i64, per_page: i64) -> Self {
-        let offset = (page.max(1) - 1) * per_page;
-        self.limit(per_page).offset(offset)
-    }
-
-    // ─── Terminal Operations ─────────────────────────────────────
-
-    /// Execute the query and return all matching entities.
-    pub fn to_list(self) -> OrmResult<Vec<T>> {
-        let (sql, param_boxes, interceptors, client) = self.into_select_parts();
-        let param_refs: Vec<&(dyn ToSql + Sync)> = param_boxes
-            .iter()
-            .map(|p| p.as_ref() as &(dyn ToSql + Sync))
-            .collect();
-        let rows = interceptor::intercepted_query(&interceptors, client, &sql, &param_refs)?;
-        Ok(rows.iter().map(T::from_row).collect())
-    }
-
-    /// Execute the query and return the first match, or `None`.
-    pub fn first(self) -> OrmResult<Option<T>> {
-        let builder = self.limit(1);
-        let mut results = builder.to_list()?;
-        Ok(if results.is_empty() {
-            None
-        } else {
-            Some(results.swap_remove(0))
+    /// Append `ORDER BY column DESC`.
+    pub fn order_by_desc(self, column: &str) -> Self {
+        self.order_by(Order {
+            column: column.into(),
+            descending: true,
         })
     }
 
-    /// Execute the query and return exactly one result, or error.
-    pub fn single(self) -> OrmResult<T> {
-        let results = self.to_list()?;
-        match results.len() {
-            0 => Err(crate::error::OrmError::NotFound(format!(
-                "No matching {} found",
+    /// Return at most `n` rows.
+    pub fn limit(mut self, n: i64) -> Self {
+        self.limit = Some(n);
+        self
+    }
+
+    /// Skip `n` rows.
+    pub fn offset(mut self, n: i64) -> Self {
+        self.offset = Some(n);
+        self
+    }
+
+    /// LIMIT + OFFSET pagination; pages are 1-based.
+    ///
+    /// Cost grows with the page number. For deep paging use a keyset instead:
+    /// `where_gt("id", last_id).order_by("id").limit(n)`, or for composite keys
+    /// `where_raw("(created_at, id) > ($1, $2)", ..)`.
+    pub fn paginate(self, page: i64, per_page: i64) -> Self {
+        let offset = (page.max(1) - 1).saturating_mul(per_page);
+        self.limit(per_page).offset(offset)
+    }
+
+    /// Remove duplicate rows.
+    pub fn distinct(mut self) -> Self {
+        self.distinct = true;
+        self
+    }
+
+    // ─── Row locks ───────────────────────────────────────────────
+
+    /// `FOR UPDATE`. Like all row locks it is held until the transaction ends,
+    /// so outside an explicit transaction it is released immediately.
+    pub fn for_update(self) -> Self {
+        self.lock("FOR UPDATE")
+    }
+
+    /// `FOR NO KEY UPDATE`: like `for_update` but does not block foreign-key checks.
+    pub fn for_no_key_update(self) -> Self {
+        self.lock("FOR NO KEY UPDATE")
+    }
+
+    /// `FOR SHARE`
+    pub fn for_share(self) -> Self {
+        self.lock("FOR SHARE")
+    }
+
+    /// `FOR KEY SHARE`
+    pub fn for_key_share(self) -> Self {
+        self.lock("FOR KEY SHARE")
+    }
+
+    /// Fail with `ErrorKind::LockNotAvailable` instead of waiting for a locked row.
+    pub fn nowait(self) -> Self {
+        self.wait(LockWait::NoWait)
+    }
+
+    /// Leave out rows that are locked by others.
+    pub fn skip_locked(self) -> Self {
+        self.wait(LockWait::SkipLocked)
+    }
+
+    fn lock(mut self, clause: &'static str) -> Self {
+        self.lock = Some(clause);
+        self
+    }
+
+    fn wait(mut self, wait: LockWait) -> Self {
+        // `Block` is never set by callers; it marks two contradictory requests.
+        self.lock_wait = Some(match self.lock_wait {
+            Some(previous) if previous != wait => LockWait::Block,
+            _ => wait,
+        });
+        self
+    }
+
+    fn lock_sql(&self) -> OrmResult<String> {
+        let invalid = |m: &str| Err(OrmError::Validation(m.into()));
+        let Some(lock) = self.lock else {
+            return match self.lock_wait {
+                Some(_) => invalid("nowait()/skip_locked() need a row lock such as for_update()"),
+                None => Ok(String::new()),
+            };
+        };
+        if self.distinct {
+            return invalid("row locks cannot be combined with distinct()");
+        }
+        Ok(match self.lock_wait {
+            None => format!(" {lock}"),
+            Some(LockWait::NoWait) => format!(" {lock} NOWAIT"),
+            Some(LockWait::SkipLocked) => format!(" {lock} SKIP LOCKED"),
+            Some(LockWait::Block) => {
+                return invalid("nowait() and skip_locked() exclude each other")
+            }
+        })
+    }
+
+    // ─── SQL generation ──────────────────────────────────────────
+
+    fn take_where(&mut self, params: &mut Vec<OwnedParam>) -> OrmResult<String> {
+        let mut parts = Vec::new();
+        for cond in std::mem::take(&mut self.conds) {
+            parts.push(cond.render(params)?);
+        }
+        parts.extend(self.scope.read_filters::<T>()?);
+        Ok(where_sql(&parts))
+    }
+
+    fn tail_sql(&self) -> OrmResult<String> {
+        let mut sql = String::new();
+        for (i, order) in self.orders.iter().enumerate() {
+            sql.push_str(if i == 0 { " ORDER BY " } else { ", " });
+            sql.push_str(&quote_ident(&order.column)?);
+            sql.push_str(if order.descending { " DESC" } else { " ASC" });
+        }
+        for (keyword, value) in [("LIMIT", self.limit), ("OFFSET", self.offset)] {
+            if let Some(n) = value {
+                if n < 0 {
+                    return Err(OrmError::Validation(format!(
+                        "{keyword} must not be negative"
+                    )));
+                }
+                sql.push_str(&format!(" {keyword} {n}"));
+            }
+        }
+        Ok(sql)
+    }
+
+    fn select_sql(&mut self, columns: &str) -> OrmResult<(String, Vec<OwnedParam>)> {
+        let mut params = Vec::new();
+        let filter = self.take_where(&mut params)?;
+        let sql = format!(
+            "SELECT {}{columns} FROM {}{filter}{}{}",
+            if self.distinct { "DISTINCT " } else { "" },
+            quote_ident(T::table_name())?,
+            self.tail_sql()?,
+            self.lock_sql()?,
+        );
+        Ok((sql, params))
+    }
+
+    async fn run_select(mut self, columns: &str) -> OrmResult<(Vec<tokio_postgres::Row>, Self)> {
+        let (sql, params) = self.select_sql(columns)?;
+        let rows = self
+            .scope
+            .query(
+                self.client,
+                "SELECT",
+                Some(T::table_name()),
+                &sql,
+                &param_refs(&params),
+            )
+            .await?;
+        Ok((rows, self))
+    }
+
+    pub(crate) async fn do_to_list(self) -> OrmResult<Vec<T>> {
+        let columns = quoted_columns(T::columns())?;
+        let (rows, _) = self.run_select(&columns).await?;
+        rows.iter().map(T::try_from_row).collect()
+    }
+
+    async fn do_first(self) -> OrmResult<Option<T>> {
+        let limit = self.limit.map_or(1, |n| n.min(1));
+        Ok(self.limit(limit).do_to_list().await?.pop())
+    }
+
+    async fn do_single_or_default(self) -> OrmResult<Option<T>> {
+        // Two rows are enough to prove the result is not unique.
+        let limit = self.limit.map_or(2, |n| n.min(2));
+        let mut rows = self.limit(limit).do_to_list().await?;
+        match rows.len() {
+            0 | 1 => Ok(rows.pop()),
+            _ => Err(OrmError::Validation(format!(
+                "Expected at most 1 result from {}, got more",
                 T::table_name()
             ))),
-            1 => Ok(results.into_iter().next().unwrap()),
-            n => Err(crate::error::OrmError::Validation(format!(
-                "Expected 1 result from {}, got {}",
-                T::table_name(),
-                n
-            ))),
         }
     }
 
-    /// Check if any matching row exists.
-    pub fn any(self) -> OrmResult<bool> {
-        let count = self.count()?;
-        Ok(count > 0)
+    async fn do_single(self) -> OrmResult<T> {
+        self.do_single_or_default()
+            .await?
+            .ok_or_else(|| OrmError::NotFound(format!("No matching {} found", T::table_name())))
     }
 
-    /// Count matching rows.
-    pub fn count(self) -> OrmResult<i64> {
-        let (sql, param_boxes, interceptors, client) = self.into_aggregate_parts("COUNT(*)");
-        let param_refs: Vec<&(dyn ToSql + Sync)> = param_boxes
-            .iter()
-            .map(|p| p.as_ref() as &(dyn ToSql + Sync))
-            .collect();
-        let rows = interceptor::intercepted_query(&interceptors, client, &sql, &param_refs)?;
-        Ok(rows[0].get(0))
-    }
-
-    /// SUM of a column. Returns `None` if no rows match.
-    pub fn sum(self, column: &str) -> OrmResult<Option<f64>> {
-        let expr = format!("SUM({}::float8)", column);
-        let (sql, param_boxes, interceptors, client) = self.into_aggregate_parts(&expr);
-        let param_refs: Vec<&(dyn ToSql + Sync)> = param_boxes
-            .iter()
-            .map(|p| p.as_ref() as &(dyn ToSql + Sync))
-            .collect();
-        let rows = interceptor::intercepted_query(&interceptors, client, &sql, &param_refs)?;
-        Ok(rows[0].get(0))
-    }
-
-    /// AVG of a column. Returns `None` if no rows match.
-    pub fn avg(self, column: &str) -> OrmResult<Option<f64>> {
-        let expr = format!("AVG({}::float8)", column);
-        let (sql, param_boxes, interceptors, client) = self.into_aggregate_parts(&expr);
-        let param_refs: Vec<&(dyn ToSql + Sync)> = param_boxes
-            .iter()
-            .map(|p| p.as_ref() as &(dyn ToSql + Sync))
-            .collect();
-        let rows = interceptor::intercepted_query(&interceptors, client, &sql, &param_refs)?;
-        Ok(rows[0].get(0))
-    }
-
-    /// MIN of a column. Returns `None` if no rows match.
-    pub fn min(self, column: &str) -> OrmResult<Option<f64>> {
-        let expr = format!("MIN({}::float8)", column);
-        let (sql, param_boxes, interceptors, client) = self.into_aggregate_parts(&expr);
-        let param_refs: Vec<&(dyn ToSql + Sync)> = param_boxes
-            .iter()
-            .map(|p| p.as_ref() as &(dyn ToSql + Sync))
-            .collect();
-        let rows = interceptor::intercepted_query(&interceptors, client, &sql, &param_refs)?;
-        Ok(rows[0].get(0))
-    }
-
-    /// MAX of a column. Returns `None` if no rows match.
-    pub fn max(self, column: &str) -> OrmResult<Option<f64>> {
-        let expr = format!("MAX({}::float8)", column);
-        let (sql, param_boxes, interceptors, client) = self.into_aggregate_parts(&expr);
-        let param_refs: Vec<&(dyn ToSql + Sync)> = param_boxes
-            .iter()
-            .map(|p| p.as_ref() as &(dyn ToSql + Sync))
-            .collect();
-        let rows = interceptor::intercepted_query(&interceptors, client, &sql, &param_refs)?;
-        Ok(rows[0].get(0))
-    }
-
-    // ─── Include (Eager Loading) Terminals ───────────────────
-
-    /// Execute the filtered query and eager-load a **one-to-many** relationship.
-    ///
-    /// The `fk_column` is the column on the child table (R) that references
-    /// this entity's primary key.
-    ///
-    /// ```ignore
-    /// let users_with_posts = ctx.set::<User>().query()
-    ///     .where_like("name", "%Alice%".to_string())
-    ///     .include_many::<Post>("user_id")?;
-    /// ```
-    pub fn include_many<R: Entity>(self, fk_column: &str) -> OrmResult<Vec<Related<T, R>>> {
-        let (sql, param_boxes, interceptors, client) = self.into_select_parts();
-        let param_refs: Vec<&(dyn ToSql + Sync)> = param_boxes
-            .iter()
-            .map(|p| p.as_ref() as &(dyn ToSql + Sync))
-            .collect();
-        let parent_rows = interceptor::intercepted_query(&interceptors, client, &sql, &param_refs)?;
-        if parent_rows.is_empty() {
-            return Ok(Vec::new());
+    /// Evaluate one scalar over the matching rows; `None` when suppressed.
+    async fn scalar<V: FromSqlOwned>(mut self, expression: &str) -> OrmResult<Option<V>> {
+        if self.lock.is_some() || self.lock_wait.is_some() {
+            return Err(OrmError::Validation(
+                "row locks cannot be combined with aggregates".into(),
+            ));
         }
-
-        let pk_col = T::primary_key();
-        let parent_ids: Vec<i32> = parent_rows.iter().map(|r| r.get(pk_col)).collect();
-
-        let child_sql = format!(
-            "SELECT {} FROM {} WHERE {} = ANY($1)",
-            R::columns().join(", "),
-            R::table_name(),
-            fk_column
-        );
-        let child_rows = client.query(&child_sql, &[&parent_ids])?;
-
-        let mut groups: HashMap<i32, Vec<R>> = HashMap::new();
-        for row in &child_rows {
-            let fk: i32 = row.get(fk_column);
-            groups.entry(fk).or_default().push(R::from_row(row));
-        }
-
-        Ok(parent_rows
-            .iter()
-            .map(|row| {
-                let pk: i32 = row.get(pk_col);
-                Related {
-                    entity: T::from_row(row),
-                    related: groups.remove(&pk).unwrap_or_default(),
-                }
-            })
-            .collect())
-    }
-
-    /// Execute the filtered query and eager-load a **many-to-one** relationship.
-    ///
-    /// The `fk_column` is the column on **this** entity's table (T) that references
-    /// the related entity's primary key.
-    ///
-    /// ```ignore
-    /// let posts_with_author = ctx.set::<Post>().query()
-    ///     .where_gt("id", 0)
-    ///     .include_one::<User>("user_id")?;
-    /// ```
-    pub fn include_one<R: Entity>(self, fk_column: &str) -> OrmResult<Vec<WithOne<T, R>>> {
-        let (sql, param_boxes, interceptors, client) = self.into_select_parts();
-        let param_refs: Vec<&(dyn ToSql + Sync)> = param_boxes
-            .iter()
-            .map(|p| p.as_ref() as &(dyn ToSql + Sync))
-            .collect();
-        let parent_rows = interceptor::intercepted_query(&interceptors, client, &sql, &param_refs)?;
-        if parent_rows.is_empty() {
-            return Ok(Vec::new());
-        }
-
-        let fk_values: Vec<Option<i32>> = parent_rows.iter().map(|r| r.get(fk_column)).collect();
-
-        let unique_fks: Vec<i32> = {
-            let mut seen = std::collections::HashSet::new();
-            fk_values
-                .iter()
-                .filter_map(|v| *v)
-                .filter(|v| seen.insert(*v))
-                .collect()
+        let sliced = self.distinct || self.limit.is_some() || self.offset.is_some();
+        let mut params = Vec::new();
+        let source = if sliced {
+            // Aggregate exactly the rows `to_list` would return.
+            let (inner, inner_params) = self.select_sql(&quoted_columns(T::columns())?)?;
+            params = inner_params;
+            format!("({inner}) AS q")
+        } else {
+            let filter = self.take_where(&mut params)?;
+            format!("{}{filter}", quote_ident(T::table_name())?)
         };
-
-        if unique_fks.is_empty() {
-            return Ok(parent_rows
-                .iter()
-                .map(|row| WithOne {
-                    entity: T::from_row(row),
-                    related: None,
-                })
-                .collect());
+        let sql = format!("SELECT {expression} FROM {source}");
+        let rows = self
+            .scope
+            .query(
+                self.client,
+                "SELECT",
+                Some(T::table_name()),
+                &sql,
+                &param_refs(&params),
+            )
+            .await?;
+        match rows.first() {
+            Some(row) => Ok(Some(row.try_get(0)?)),
+            None => Ok(None),
         }
-
-        let related_sql = format!(
-            "SELECT {} FROM {} WHERE {} = ANY($1)",
-            R::columns().join(", "),
-            R::table_name(),
-            R::primary_key()
-        );
-        let related_rows = client.query(&related_sql, &[&unique_fks])?;
-
-        let rel_pk = R::primary_key();
-        let related_map: HashMap<i32, usize> = related_rows
-            .iter()
-            .enumerate()
-            .map(|(i, r)| (r.get::<_, i32>(rel_pk), i))
-            .collect();
-
-        Ok(parent_rows
-            .iter()
-            .zip(fk_values.iter())
-            .map(|(row, fk)| {
-                let related = fk.and_then(|fk_val| {
-                    related_map
-                        .get(&fk_val)
-                        .map(|&idx| R::from_row(&related_rows[idx]))
-                });
-                WithOne {
-                    entity: T::from_row(row),
-                    related,
-                }
-            })
-            .collect())
     }
 
-    // ─── SQL Generation (private) ────────────────────────────────
+    pub(crate) async fn do_count(self) -> OrmResult<i64> {
+        Ok(self.scalar("COUNT(*)").await?.unwrap_or(0))
+    }
 
-    #[allow(dead_code)]
-    fn build_where_and_params(where_groups: &[WhereGroup]) -> (String, Vec<&(dyn ToSql + Sync)>) {
-        if where_groups.is_empty() {
-            return (String::new(), Vec::new());
+    async fn do_any(self) -> OrmResult<bool> {
+        let limit = self.limit.map_or(1, |n| n.min(1));
+        Ok(self.limit(limit).do_count().await? > 0)
+    }
+
+    async fn aggregate(self, function: &str, column: &str) -> OrmResult<Option<f64>> {
+        let expression = format!("{function}({}::float8)", quote_ident(column)?);
+        Ok(self.scalar::<Option<f64>>(&expression).await?.flatten())
+    }
+
+    async fn do_sum_as<V: FromSqlOwned>(self, column: &str) -> OrmResult<Option<V>> {
+        let expression = format!("SUM({})", quote_ident(column)?);
+        Ok(self.scalar::<Option<V>>(&expression).await?.flatten())
+    }
+
+    async fn do_pluck<V: FromSqlOwned>(self, column: &str) -> OrmResult<Vec<V>> {
+        let (rows, _) = self.run_select(&quote_ident(column)?).await?;
+        rows.iter().map(|row| Ok(row.try_get(0)?)).collect()
+    }
+
+    // ─── Bulk writes ─────────────────────────────────────────────
+
+    /// The WHERE clause of a bulk write, which must be an explicit choice.
+    fn write_where(&mut self, params: &mut Vec<OwnedParam>) -> OrmResult<String> {
+        if self.conds.is_empty() {
+            return Err(OrmError::Validation(
+                "bulk update/delete needs a condition; use where_raw(\"TRUE\", vec![]) to affect \
+                 every row"
+                    .into(),
+            ));
         }
+        let shaped = !self.orders.is_empty()
+            || self.limit.is_some()
+            || self.offset.is_some()
+            || self.distinct
+            || self.lock.is_some()
+            || self.lock_wait.is_some();
+        if shaped {
+            return Err(OrmError::Validation(
+                "bulk update/delete supports conditions only".into(),
+            ));
+        }
+        self.take_where(params)
+    }
 
-        let mut offset = 1i32;
-        let mut params: Vec<&(dyn ToSql + Sync)> = Vec::new();
-        let mut fragments: Vec<String> = Vec::new();
+    async fn do_update(mut self, f: impl FnOnce(SetBuilder) -> SetBuilder) -> OrmResult<u64> {
+        let mut params = Vec::new();
+        let mut set = Vec::new();
+        for (column, value) in f(SetBuilder::default()).values {
+            params.push(value);
+            set.push(format!("{} = ${}", quote_ident(&column)?, params.len()));
+        }
+        if set.is_empty() {
+            return Err(OrmError::Validation("update() sets no columns".into()));
+        }
+        if let Some(version) = T::row_version_column() {
+            let version = quote_ident(version)?;
+            set.push(format!("{version} = {version} + 1"));
+        }
+        let filter = self.write_where(&mut params)?;
+        let table = quote_ident(T::table_name())?;
+        let op = Op {
+            table: T::table_name(),
+            operation: "UPDATE",
+            sql: format!("UPDATE {table} SET {}{filter}", set.join(", ")),
+            params,
+            versioned: false,
+        };
+        self.scope.run(self.client, &op).await
+    }
 
-        for group in where_groups {
-            // IS NULL/IS NOT NULL clauses don't consume a parameter
-            if is_null_clause(group) {
-                fragments.push(null_clause_sql(group));
-            } else {
-                fragments.push(group.to_sql(&mut offset));
-                params.extend(group.collect_params());
+    async fn do_delete(mut self) -> OrmResult<u64> {
+        let mut params = Vec::new();
+        let filter = self.write_where(&mut params)?;
+        let (operation, head) = delete_head::<T>(DeleteMode::Respect)?;
+        let op = Op {
+            table: T::table_name(),
+            operation,
+            sql: head + &filter,
+            params,
+            versioned: false,
+        };
+        self.scope.run(self.client, &op).await
+    }
+
+    // ─── Eager loading ───────────────────────────────────────────
+
+    /// Parents plus the text form of `key`, which groups any key type uniformly.
+    async fn parents(
+        self,
+        key: &str,
+    ) -> OrmResult<(Vec<T>, Vec<Option<String>>, &'a mut C, Scope)> {
+        if self.distinct {
+            return Err(OrmError::Validation(
+                "eager loading cannot be combined with distinct()".into(),
+            ));
+        }
+        let columns = include::keyed_columns::<T>(key)?;
+        let (rows, this) = self.run_select(&columns).await?;
+        let (parents, keys) = include::split_rows(&rows)?;
+        Ok((parents, keys, this.client, this.scope))
+    }
+
+    pub(crate) async fn do_include_many<R: Entity>(
+        self,
+        fk: &str,
+    ) -> OrmResult<Vec<Related<T, R>>> {
+        let (parents, keys, client, scope) = self.parents(T::primary_key()).await?;
+        include::attach_many(client, &scope, parents, keys, fk).await
+    }
+
+    pub(crate) async fn do_include_one<R: Entity>(self, fk: &str) -> OrmResult<Vec<WithOne<T, R>>> {
+        let (parents, keys, client, scope) = self.parents(fk).await?;
+        include::attach_one(client, &scope, parents, keys, fk).await
+    }
+}
+
+macro_rules! query_api {
+    ($client:ty, [$($async:tt)?], $wait:ident) => {
+        impl<'a, T: Entity> QueryBuilder<'a, T, $client> {
+            /// Return all matching entities.
+            pub $($async)? fn to_list(self) -> OrmResult<Vec<T>> {
+                crate::driver::$wait!(self.do_to_list())
+            }
+
+            /// Return the first match in the requested order, or `None`.
+            /// Further matches are ignored; use `single` when there must be only one.
+            pub $($async)? fn first(self) -> OrmResult<Option<T>> {
+                crate::driver::$wait!(self.do_first())
+            }
+
+            /// The LINQ name for [`first`](Self::first).
+            pub $($async)? fn first_or_default(self) -> OrmResult<Option<T>> {
+                crate::driver::$wait!(self.do_first())
+            }
+
+            /// Return the only match. No match is `NotFound`, several are `Validation`.
+            pub $($async)? fn single(self) -> OrmResult<T> {
+                crate::driver::$wait!(self.do_single())
+            }
+
+            /// Return the only match or `None`; several matches are a `Validation` error.
+            pub $($async)? fn single_or_default(self) -> OrmResult<Option<T>> {
+                crate::driver::$wait!(self.do_single_or_default())
+            }
+
+            /// Whether any row matches.
+            pub $($async)? fn any(self) -> OrmResult<bool> {
+                crate::driver::$wait!(self.do_any())
+            }
+
+            /// Count matching rows, honouring `limit`, `offset` and `distinct`.
+            pub $($async)? fn count(self) -> OrmResult<i64> {
+                crate::driver::$wait!(self.do_count())
+            }
+
+            /// SUM as `f64`; `None` if no rows match. Use [`sum_as`](Self::sum_as) for exact values.
+            pub $($async)? fn sum(self, column: &str) -> OrmResult<Option<f64>> {
+                crate::driver::$wait!(self.aggregate("SUM", column))
+            }
+
+            /// SUM in PostgreSQL's own result type: `i64` for INTEGER columns,
+            /// `Decimal` (feature `decimal`) for BIGINT and NUMERIC.
+            pub $($async)? fn sum_as<V: FromSqlOwned>(self, column: &str) -> OrmResult<Option<V>> {
+                crate::driver::$wait!(self.do_sum_as(column))
+            }
+
+            /// AVG as `f64`; `None` if no rows match.
+            pub $($async)? fn avg(self, column: &str) -> OrmResult<Option<f64>> {
+                crate::driver::$wait!(self.aggregate("AVG", column))
+            }
+
+            /// MIN as `f64`; `None` if no rows match.
+            pub $($async)? fn min(self, column: &str) -> OrmResult<Option<f64>> {
+                crate::driver::$wait!(self.aggregate("MIN", column))
+            }
+
+            /// MAX as `f64`; `None` if no rows match.
+            pub $($async)? fn max(self, column: &str) -> OrmResult<Option<f64>> {
+                crate::driver::$wait!(self.aggregate("MAX", column))
+            }
+
+            /// Fetch a single column of the matching rows.
+            pub $($async)? fn pluck<V: FromSqlOwned>(self, column: &str) -> OrmResult<Vec<V>> {
+                crate::driver::$wait!(self.do_pluck(column))
+            }
+
+            /// Update every matching row and return how many changed.
+            ///
+            /// With conditions on the current state this is a compare-and-swap:
+            /// exactly one of several concurrent callers sees `1`. A
+            /// `#[row_version]` column is incremented. At least one condition is required.
+            pub $($async)? fn update(
+                self,
+                f: impl FnOnce(SetBuilder) -> SetBuilder,
+            ) -> OrmResult<u64> {
+                crate::driver::$wait!(self.do_update(f))
+            }
+
+            /// Delete every matching row (soft-delete entities are marked instead).
+            /// At least one condition is required.
+            pub $($async)? fn delete(self) -> OrmResult<u64> {
+                crate::driver::$wait!(self.do_delete())
+            }
+
+            /// Load matching entities with their children (one extra query in total).
+            /// `fk_column` is the column of `R` that references `T`'s primary key.
+            pub $($async)? fn include_many<R: Entity>(
+                self,
+                fk_column: &str,
+            ) -> OrmResult<Vec<Related<T, R>>> {
+                crate::driver::$wait!(self.do_include_many(fk_column))
+            }
+
+            /// Load matching entities with the entity they reference (one extra query in total).
+            /// `fk_column` is the column of `T` that references `R`'s primary key.
+            pub $($async)? fn include_one<R: Entity>(
+                self,
+                fk_column: &str,
+            ) -> OrmResult<Vec<WithOne<T, R>>> {
+                crate::driver::$wait!(self.do_include_one(fk_column))
             }
         }
-
-        let where_sql = format!(" WHERE {}", fragments.join(" AND "));
-        (where_sql, params)
-    }
-
-    fn build_order_sql(order_clauses: &[(String, SortOrder)]) -> String {
-        if order_clauses.is_empty() {
-            return String::new();
-        }
-
-        let parts: Vec<String> = order_clauses
-            .iter()
-            .map(|(col, dir)| {
-                let d = match dir {
-                    SortOrder::Asc => "ASC",
-                    SortOrder::Desc => "DESC",
-                };
-                format!("{} {}", col, d)
-            })
-            .collect();
-
-        format!(" ORDER BY {}", parts.join(", "))
-    }
-
-    fn build_limit_offset_sql(limit_val: Option<i64>, offset_val: Option<i64>) -> String {
-        let mut sql = String::new();
-        if let Some(limit) = limit_val {
-            sql.push_str(&format!(" LIMIT {}", limit));
-        }
-        if let Some(offset) = offset_val {
-            sql.push_str(&format!(" OFFSET {}", offset));
-        }
-        sql
-    }
-
-    /// Consume self, build a SELECT query, and return (sql, owned_params, interceptors, client).
-    fn into_select_parts(self) -> QueryExecutionParts<'a> {
-        let (where_sql, owned_params) =
-            Self::build_where_owned(self.where_groups, &self.raw_filters);
-        let order_sql = Self::build_order_sql(&self.order_clauses);
-        let limit_offset_sql = Self::build_limit_offset_sql(self.limit_val, self.offset_val);
-
-        let sql = format!(
-            "SELECT {} FROM {}{}{}{}",
-            T::columns().join(", "),
-            T::table_name(),
-            where_sql,
-            order_sql,
-            limit_offset_sql
-        );
-
-        (sql, owned_params, self.interceptors, self.client)
-    }
-
-    /// Consume self, build an aggregate query, and return (sql, owned_params, interceptors, client).
-    fn into_aggregate_parts(self, aggregate_expr: &str) -> QueryExecutionParts<'a> {
-        let (where_sql, owned_params) =
-            Self::build_where_owned(self.where_groups, &self.raw_filters);
-
-        let sql = format!(
-            "SELECT {} FROM {}{}",
-            aggregate_expr,
-            T::table_name(),
-            where_sql
-        );
-
-        (sql, owned_params, self.interceptors, self.client)
-    }
-
-    /// Build WHERE clause from parameterized groups + raw filter strings.
-    fn build_where_owned(
-        where_groups: Vec<WhereGroup>,
-        raw_filters: &[String],
-    ) -> (String, Vec<Box<dyn ToSql + Sync + Send>>) {
-        if where_groups.is_empty() && raw_filters.is_empty() {
-            return (String::new(), Vec::new());
-        }
-
-        let mut offset = 1i32;
-        let mut fragments: Vec<String> = Vec::new();
-        let mut owned_params: Vec<Box<dyn ToSql + Sync + Send>> = Vec::new();
-
-        // First pass: build SQL fragments (need immutable borrow)
-        for group in &where_groups {
-            if is_null_clause(group) {
-                fragments.push(null_clause_sql(group));
-            } else {
-                fragments.push(group.to_sql(&mut offset));
-            }
-        }
-
-        // Second pass: extract owned values (consumes the groups)
-        for group in where_groups {
-            collect_owned_params(group, &mut owned_params);
-        }
-
-        // Append raw filters (no parameters)
-        for filter in raw_filters {
-            fragments.push(filter.clone());
-        }
-
-        if fragments.is_empty() {
-            return (String::new(), Vec::new());
-        }
-
-        let where_sql = format!(" WHERE {}", fragments.join(" AND "));
-        (where_sql, owned_params)
-    }
+    };
 }
-
-// ─── OR Builder ──────────────────────────────────────────────────
-
-/// Helper for building OR groups inside `QueryBuilder::or()`.
-pub struct OrBuilder {
-    pub(crate) clauses: Vec<WhereClause>,
-}
-
-impl OrBuilder {
-    fn new() -> Self {
-        OrBuilder {
-            clauses: Vec::new(),
-        }
-    }
-
-    pub fn where_eq<V: ToSql + Sync + Send + 'static>(mut self, column: &str, value: V) -> Self {
-        self.clauses.push(WhereClause {
-            sql: format!("{} = {{}}", column),
-            value: Box::new(value),
-        });
-        self
-    }
-
-    pub fn where_neq<V: ToSql + Sync + Send + 'static>(mut self, column: &str, value: V) -> Self {
-        self.clauses.push(WhereClause {
-            sql: format!("{} != {{}}", column),
-            value: Box::new(value),
-        });
-        self
-    }
-
-    pub fn where_gt<V: ToSql + Sync + Send + 'static>(mut self, column: &str, value: V) -> Self {
-        self.clauses.push(WhereClause {
-            sql: format!("{} > {{}}", column),
-            value: Box::new(value),
-        });
-        self
-    }
-
-    pub fn where_gte<V: ToSql + Sync + Send + 'static>(mut self, column: &str, value: V) -> Self {
-        self.clauses.push(WhereClause {
-            sql: format!("{} >= {{}}", column),
-            value: Box::new(value),
-        });
-        self
-    }
-
-    pub fn where_lt<V: ToSql + Sync + Send + 'static>(mut self, column: &str, value: V) -> Self {
-        self.clauses.push(WhereClause {
-            sql: format!("{} < {{}}", column),
-            value: Box::new(value),
-        });
-        self
-    }
-
-    pub fn where_lte<V: ToSql + Sync + Send + 'static>(mut self, column: &str, value: V) -> Self {
-        self.clauses.push(WhereClause {
-            sql: format!("{} <= {{}}", column),
-            value: Box::new(value),
-        });
-        self
-    }
-
-    pub fn where_like(mut self, column: &str, pattern: String) -> Self {
-        self.clauses.push(WhereClause {
-            sql: format!("{} LIKE {{}}", column),
-            value: Box::new(pattern),
-        });
-        self
-    }
-}
-
-// ─── IS NULL Marker ──────────────────────────────────────────────
-
-/// Internal marker type for IS NULL / IS NOT NULL clauses.
-/// These clauses don't use a parameter placeholder.
-#[derive(Debug)]
-struct IsNullMarker;
-
-impl postgres::types::ToSql for IsNullMarker {
-    fn to_sql(
-        &self,
-        _ty: &postgres::types::Type,
-        _out: &mut postgres::types::private::BytesMut,
-    ) -> Result<postgres::types::IsNull, Box<dyn std::error::Error + Sync + Send>> {
-        Ok(postgres::types::IsNull::Yes)
-    }
-
-    fn accepts(_ty: &postgres::types::Type) -> bool {
-        true
-    }
-
-    postgres::types::to_sql_checked!();
-}
-
-/// Check if a WhereGroup is an IS NULL/IS NOT NULL clause (no parameter needed).
-fn is_null_clause(group: &WhereGroup) -> bool {
-    match group {
-        WhereGroup::Clause(c) => c.sql.contains("IS NULL") || c.sql.contains("IS NOT NULL"),
-        _ => false,
-    }
-}
-
-/// Get the raw SQL for an IS NULL clause (no placeholder substitution).
-fn null_clause_sql(group: &WhereGroup) -> String {
-    match group {
-        WhereGroup::Clause(c) => c.sql.clone(),
-        _ => unreachable!(),
-    }
-}
-
-/// Recursively consume a WhereGroup and collect owned parameter boxes.
-/// Skips IS NULL markers.
-fn collect_owned_params(
-    group: WhereGroup,
-    out: &mut Vec<Box<dyn postgres::types::ToSql + Sync + Send>>,
-) {
-    match group {
-        WhereGroup::Clause(c) => {
-            if !c.sql.contains("IS NULL") && !c.sql.contains("IS NOT NULL") {
-                out.push(c.value);
-            }
-        }
-        WhereGroup::And(groups) | WhereGroup::Or(groups) => {
-            for g in groups {
-                collect_owned_params(g, out);
-            }
-        }
-    }
-}
+crate::driver::for_each_provider!(query_api);

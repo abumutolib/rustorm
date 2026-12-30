@@ -42,15 +42,7 @@ pub enum CascadeType {
 /// A parent entity with its related children (one-to-many).
 ///
 /// Returned by `include_many` operations.
-///
-/// ```ignore
-/// let users_with_posts: Vec<Related<User, Post>> =
-///     ctx.set::<User>().include_many::<Post>("user_id").all()?;
-///
-/// for r in &users_with_posts {
-///     println!("User: {:?} has {} posts", r.entity, r.related.len());
-/// }
-/// ```
+/// See `examples/relationships.rs`.
 pub struct Related<T, R> {
     pub entity: T,
     pub related: Vec<R>,
@@ -68,15 +60,7 @@ impl<T: fmt::Debug, R: fmt::Debug> fmt::Debug for Related<T, R> {
 /// A parent entity with an optional single related entity (many-to-one or one-to-one).
 ///
 /// Returned by `include_one` operations.
-///
-/// ```ignore
-/// let posts_with_author: Vec<WithOne<Post, User>> =
-///     ctx.set::<Post>().include_one::<User>("user_id").all()?;
-///
-/// for r in &posts_with_author {
-///     println!("Post: {:?}, Author: {:?}", r.entity, r.related);
-/// }
-/// ```
+/// See `examples/relationships.rs`.
 pub struct WithOne<T, R> {
     pub entity: T,
     pub related: Option<R>,

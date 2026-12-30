@@ -1,3 +1,4 @@
 [workspace]
-members = ["rustorm", "rustorm-macros"]
+members = ["rustorm", "rustorm-macros", "examples/axum-app"]
+default-members = ["rustorm", "rustorm-macros"]
 resolver = "2"

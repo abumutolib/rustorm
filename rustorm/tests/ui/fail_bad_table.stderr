@@ -1,0 +1,5 @@
+error: invalid SQL identifier "users; DROP TABLE users"
+ --> tests/ui/fail_bad_table.rs:4:9
+  |
+4 | #[table("users; DROP TABLE users")]
+  |         ^^^^^^^^^^^^^^^^^^^^^^^^^

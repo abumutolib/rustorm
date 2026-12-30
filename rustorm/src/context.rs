@@ -1,116 +1,83 @@
 use crate::config::DbConfig;
 use crate::dbset::DbSet;
+use crate::driver::{DefaultClient, Driver, Param};
 use crate::entity::Entity;
 use crate::error::OrmResult;
-use crate::interceptor::QueryInterceptor;
+use crate::interceptor::{QueryInterceptor, Scope};
 use crate::migration::migrator::{MigrationResult, Migrator};
+use crate::migration::operations::MigrationOp;
 use crate::migration::schema::TableDef;
-use crate::seed::DbSeeder;
-use crate::tracking::tracker::ChangeTracker;
-use postgres::{Client, NoTls};
-use std::collections::HashMap;
+use crate::pool::Lease;
+#[cfg(feature = "sync")]
+use crate::statements::{StatementCache, DEFAULT_CAPACITY};
+use crate::tracking::tracker::{ChangeSummary, ChangeTracker};
+#[cfg(feature = "sync")]
+use crate::transaction::RetryPolicy;
+use crate::transaction::{Transaction, TransactionOptions};
 use std::sync::Arc;
+use tokio_postgres::types::ToSql;
 
 /// The central context for database operations — inspired by EF's `DbContext`.
 ///
-/// Supports two usage patterns:
+/// Use it through the aliases [`DbContext`] (blocking) and `AsyncDbContext`
+/// (native async). It owns one connection, or borrows one from a pool and
+/// returns it on drop.
 ///
-/// **Immediate mode** — via `set::<T>()`, operations execute instantly:
-/// ```ignore
-/// ctx.set::<User>().add(&user)?;   // executes INSERT right now
-/// ctx.set::<User>().find(1)?;       // executes SELECT right now
-/// ```
+/// **Immediate mode** — `set::<T>()` operations execute instantly.
 ///
-/// **Unit of Work mode** — via `add()` / `update()` / `remove()` + `save_changes()`:
-/// ```ignore
-/// ctx.add(&user1);                  // queued
-/// ctx.add(&user2);                  // queued
-/// ctx.update(&existing_user);       // queued
-/// ctx.remove::<User>(5);            // queued
-/// ctx.save_changes()?;              // executes all in one transaction
+/// **Unit of Work** — `add()` / `update()` / `remove()` queue changes, and
+/// `save_changes()` applies them in one transaction.
+///
+/// ```no_run
+/// # use rustorm::prelude::*;
+/// # #[derive(Entity)] struct User { #[primary_key] #[auto_increment] id: i32, name: String }
+/// # #[cfg(feature = "sync")]
+/// # fn run() -> OrmResult<()> {
+/// let mut ctx = DbContext::connect("Server=localhost;Database=app;Username=app;Password=x")?;
+/// ctx.set::<User>().add(&User { id: 0, name: "now".into() })?; // executes immediately
+/// ctx.add(&User { id: 0, name: "later".into() });              // queued
+/// ctx.remove::<User, _>(5);                                    // queued
+/// ctx.save_changes()?;                                         // one transaction
+/// # Ok(()) }
 /// ```
-pub struct DbContext {
-    client: Client,
+pub struct Context<C: Driver = DefaultClient> {
+    lease: Lease<C>,
     tracker: ChangeTracker,
-    interceptors: Vec<Arc<dyn QueryInterceptor>>,
-    global_filters: HashMap<String, Vec<String>>,
+    scope: Scope,
 }
 
-impl DbContext {
-    /// Connect using an EF-style connection string.
-    ///
-    /// Format: `Server=localhost;Port=5432;Database=mydb;Username=postgres;Password=secret`
-    pub fn connect(conn_str: &str) -> OrmResult<Self> {
-        let config = DbConfig::from_connection_string(conn_str)?;
-        let pg_str = config.to_postgres_string();
-        let client = Client::connect(&pg_str, NoTls)?;
-        Ok(DbContext {
-            client,
-            tracker: ChangeTracker::new(),
-            interceptors: Vec::new(),
-            global_filters: HashMap::new(),
-        })
-    }
+/// A [`Context`] on the blocking `postgres` driver.
+///
+/// Do not use it on an async runtime's worker threads: it blocks them, and the
+/// driver panics when called from inside a Tokio task.
+#[cfg(feature = "sync")]
+pub type DbContext = Context<crate::driver::BlockingClient>;
 
-    /// Connect using a raw PostgreSQL `libpq` connection string.
-    pub fn connect_raw(pg_conn_str: &str) -> OrmResult<Self> {
-        let client = Client::connect(pg_conn_str, NoTls)?;
-        Ok(DbContext {
-            client,
-            tracker: ChangeTracker::new(),
-            interceptors: Vec::new(),
-            global_filters: HashMap::new(),
-        })
-    }
+/// A [`Context`] on the native async `tokio-postgres` driver.
+#[cfg(feature = "async")]
+pub type AsyncDbContext = Context<crate::driver::AsyncClient>;
 
-    /// Connect using a `DbConfig` instance.
-    pub fn connect_with(config: &DbConfig) -> OrmResult<Self> {
-        let pg_str = config.to_postgres_string();
-        let client = Client::connect(&pg_str, NoTls)?;
-        Ok(DbContext {
-            client,
+impl<C: Driver> Context<C> {
+    pub(crate) fn from_lease(
+        lease: Lease<C>,
+        interceptors: Vec<Arc<dyn QueryInterceptor>>,
+    ) -> Self {
+        Context {
+            lease,
             tracker: ChangeTracker::new(),
-            interceptors: Vec::new(),
-            global_filters: HashMap::new(),
-        })
-    }
-
-    /// Create a context from an existing `postgres::Client`.
-    ///
-    /// Useful when obtaining connections from a `ConnectionPool`:
-    /// ```ignore
-    /// let client = pool.take()?;
-    /// let mut ctx = DbContext::from_client(client);
-    /// ```
-    pub fn from_client(client: Client) -> OrmResult<Self> {
-        Ok(DbContext {
-            client,
-            tracker: ChangeTracker::new(),
-            interceptors: Vec::new(),
-            global_filters: HashMap::new(),
-        })
+            scope: Scope {
+                interceptors: Arc::new(interceptors),
+                ..Scope::default()
+            },
+        }
     }
 
     // ─── Immediate mode (DbSet) ─────────────────────────
 
-    /// Get a `DbSet<T>` for the given entity type.
-    ///
-    /// Operations on `DbSet` execute **immediately** against the database.
-    /// Global filters and soft-delete filters are automatically applied.
-    pub fn set<T: Entity>(&mut self) -> DbSet<'_, T> {
-        let mut filters = self
-            .global_filters
-            .get(T::table_name())
-            .cloned()
-            .unwrap_or_default();
-
-        // Automatically add soft-delete filter
-        if let Some(col) = T::soft_delete_column() {
-            filters.push(format!("{} = false", col));
-        }
-
-        let interceptors = self.interceptors.clone();
-        DbSet::new(&mut self.client, filters, interceptors)
+    /// Get a `DbSet<T>`, whose operations execute **immediately**.
+    /// Global filters and soft-delete filters are applied automatically.
+    pub fn set<T: Entity>(&mut self) -> DbSet<'_, T, C> {
+        DbSet::new(self.lease.client(), self.scope.clone())
     }
 
     // ─── Unit of Work (Change Tracking) ────────────────
@@ -122,34 +89,22 @@ impl DbContext {
 
     /// Queue an entity for UPDATE. Executes on `save_changes()`.
     pub fn update<T: Entity>(&mut self, entity: &T) {
-        self.tracker.track_modified(entity);
+        self.tracker.track_modified(entity, &self.scope);
     }
 
-    /// Queue an entity for DELETE (by entity). Executes on `save_changes()`.
+    /// Queue an entity for DELETE, or for marking if it uses `#[soft_delete]`.
+    /// With `#[row_version]`, a stale entity makes `save_changes()` fail.
     pub fn remove_entity<T: Entity>(&mut self, entity: &T) {
-        self.tracker.track_deleted(entity);
+        self.tracker.track_deleted(entity, &self.scope);
     }
 
-    /// Queue a DELETE by primary key. Executes on `save_changes()`.
+    /// Queue a DELETE by primary key. The row version, if any, is not checked.
     pub fn remove<T, K>(&mut self, id: K)
     where
         T: Entity,
-        K: postgres::types::ToSql + Sync + Send + 'static,
+        K: ToSql + Sync + Send + 'static,
     {
-        self.tracker.track_deleted_by_id::<T, K>(id);
-    }
-
-    /// Flush all pending changes to the database in a **single transaction**.
-    ///
-    /// - Added entities → INSERT
-    /// - Modified entities → UPDATE
-    /// - Deleted entities → DELETE
-    ///
-    /// Returns the total number of affected rows.
-    /// Clears the change tracker on success.
-    /// Rolls back on any error.
-    pub fn save_changes(&mut self) -> OrmResult<u64> {
-        self.tracker.flush(&mut self.client)
+        self.tracker.track_deleted_by_id::<T, K>(id, &self.scope);
     }
 
     /// Returns `true` if there are pending (unsaved) changes.
@@ -168,138 +123,50 @@ impl DbContext {
     }
 
     /// Get a summary of pending changes (added / modified / deleted counts).
-    pub fn change_summary(&self) -> crate::tracking::tracker::ChangeSummary {
+    pub fn change_summary(&self) -> ChangeSummary {
         self.tracker.summary()
     }
 
-    // ─── Raw SQL ───────────────────────────────────
-
-    /// Execute a raw SQL query and map results to entities.
-    pub fn raw_query<T: Entity>(
-        &mut self,
-        sql: &str,
-        params: &[&(dyn postgres::types::ToSql + Sync)],
-    ) -> OrmResult<Vec<T>> {
-        let rows = self.client.query(sql, params)?;
-        Ok(rows.iter().map(T::from_row).collect())
-    }
-
-    /// Execute raw SQL (INSERT/UPDATE/DELETE) and return affected row count.
-    pub fn raw_execute(
-        &mut self,
-        sql: &str,
-        params: &[&(dyn postgres::types::ToSql + Sync)],
-    ) -> OrmResult<u64> {
-        let rows = self.client.execute(sql, params)?;
-        Ok(rows)
-    }
-
-    /// Get a mutable reference to the underlying `postgres::Client`.
-    pub fn client(&mut self) -> &mut Client {
-        &mut self.client
-    }
-
-    // ─── Migrations & Schema Management ─────────────────
-
-    /// Auto-migrate the database to match the given entity table definitions.
-    ///
-    /// Compares the desired schema against the actual database schema and
-    /// applies all necessary changes (CREATE, ALTER, DROP) in a single transaction.
-    ///
-    /// ```ignore
-    /// let result = ctx.migrate(&[
-    ///     User::table_def(),
-    ///     Post::table_def(),
-    /// ])?;
-    /// println!("{}", result);
-    /// ```
-    pub fn migrate(&mut self, tables: &[TableDef]) -> OrmResult<MigrationResult> {
-        let mut migrator = Migrator::new(&mut self.client);
-        migrator.auto_migrate(tables)
-    }
-
-    /// Preview the migration SQL without applying it.
-    ///
-    /// Returns the operations and SQL that *would* be executed.
-    pub fn migration_sql(&mut self, tables: &[TableDef]) -> OrmResult<MigrationResult> {
-        let mut migrator = Migrator::new(&mut self.client);
-        migrator.preview_migration(tables)
-    }
-
-    /// Ensure all tables exist (CREATE TABLE IF NOT EXISTS).
-    ///
-    /// Does not alter existing tables — only creates missing ones.
-    pub fn ensure_created(&mut self, tables: &[TableDef]) -> OrmResult<u64> {
-        let mut migrator = Migrator::new(&mut self.client);
-        migrator.ensure_tables(tables)
-    }
-
-    /// Drop all specified tables (CASCADE).
-    pub fn ensure_deleted(&mut self, table_names: &[&str]) -> OrmResult<u64> {
-        let mut migrator = Migrator::new(&mut self.client);
-        migrator.drop_tables(table_names)
-    }
-
-    /// Apply a named migration with explicit operations.
-    ///
-    /// If the migration was already applied, returns `Ok(0)`.
-    pub fn apply_migration(
-        &mut self,
-        name: &str,
-        ops: &[crate::migration::operations::MigrationOp],
-    ) -> OrmResult<u64> {
-        let mut migrator = Migrator::new(&mut self.client);
-        migrator.apply(name, ops)
-    }
-
-    /// List all applied migration names.
-    pub fn applied_migrations(&mut self) -> OrmResult<Vec<String>> {
-        let mut migrator = Migrator::new(&mut self.client);
-        migrator.applied_migrations()
+    /// The driver client, for features Rustorm does not cover.
+    /// On the async provider, call `.client().raw()` for the `tokio_postgres::Client`.
+    pub fn client(&mut self) -> &mut C {
+        self.lease.client()
     }
 
     /// Get a `Migrator` for advanced migration operations.
-    pub fn migrator(&mut self) -> Migrator<'_> {
-        Migrator::new(&mut self.client)
+    pub fn migrator(&mut self) -> Migrator<'_, C> {
+        Migrator::new(self.lease.client())
     }
 
     // ─── Interceptors & Logging ──────────────────────────
 
     /// Add a query interceptor (logger, auditor, etc.).
-    ///
-    /// Interceptors receive events before and after every query.
-    ///
-    /// ```ignore
-    /// use std::sync::Arc;
-    /// ctx.add_interceptor(Arc::new(PrintLogger));
-    /// ctx.add_interceptor(Arc::new(SlowQueryLogger {
-    ///     threshold: Duration::from_millis(100),
-    /// }));
-    /// ```
     pub fn add_interceptor(&mut self, interceptor: Arc<dyn QueryInterceptor>) {
-        self.interceptors.push(interceptor);
+        Arc::make_mut(&mut self.scope.interceptors).push(interceptor);
     }
 
     /// Remove all interceptors.
     pub fn clear_interceptors(&mut self) {
-        self.interceptors.clear();
+        self.scope.interceptors = Arc::default();
     }
 
     // ─── Global Query Filters ────────────────────────────
 
-    /// Add a global query filter for a specific entity type.
+    /// Add a global filter for an entity type, applied to every read and write
+    /// of that type through this context, including related rows. It is not
+    /// applied to inserts or raw SQL.
     ///
-    /// The filter is a raw SQL condition that will be automatically
-    /// appended to all queries for the given entity type.
+    /// The condition is **trusted SQL**: never build it from user input.
     ///
-    /// Useful for multi-tenancy, soft delete, or row-level security.
-    ///
-    /// ```ignore
+    /// ```no_run
+    /// # use rustorm::prelude::*;
+    /// # #[derive(Entity)] struct Post { #[primary_key] id: i32, tenant_id: i32 }
+    /// # fn run(ctx: &mut Context) {
     /// ctx.add_global_filter::<Post>("tenant_id = 1");
-    /// ctx.add_global_filter::<Post>("status = 'published'");
+    /// # }
     /// ```
     pub fn add_global_filter<T: Entity>(&mut self, condition: &str) {
-        self.global_filters
+        Arc::make_mut(&mut self.scope.filters)
             .entry(T::table_name().to_string())
             .or_default()
             .push(condition.to_string());
@@ -307,53 +174,274 @@ impl DbContext {
 
     /// Remove all global filters for a specific entity type.
     pub fn clear_global_filters<T: Entity>(&mut self) {
-        self.global_filters.remove(T::table_name());
+        Arc::make_mut(&mut self.scope.filters).remove(T::table_name());
     }
 
     /// Remove all global filters for all entity types.
     pub fn clear_all_global_filters(&mut self) {
-        self.global_filters.clear();
+        self.scope.filters = Arc::default();
     }
 
-    // ─── Explicit Transactions ───────────────────────────
+    // ─── Shared implementation ───────────────────────────
 
-    /// Execute a closure within an explicit database transaction.
+    async fn do_save_changes(&mut self) -> OrmResult<u64> {
+        self.tracker.flush(self.lease.client(), &self.scope).await
+    }
+
+    async fn do_raw_query<T: Entity>(
+        &mut self,
+        sql: &str,
+        params: &[Param<'_>],
+    ) -> OrmResult<Vec<T>> {
+        let client = self.lease.client();
+        let rows = self.scope.query(client, "RAW", None, sql, params).await?;
+        rows.iter().map(T::try_from_row).collect()
+    }
+
+    async fn do_raw_execute(&mut self, sql: &str, params: &[Param<'_>]) -> OrmResult<u64> {
+        let client = self.lease.client();
+        let rows = self.scope.execute(client, "RAW", None, sql, params).await?;
+        Ok(rows.unwrap_or(0))
+    }
+
+    async fn do_begin(&mut self, options: &TransactionOptions) -> OrmResult<Transaction<'_, C>> {
+        Transaction::begin(self.lease.client(), self.scope.clone(), options).await
+    }
+}
+
+macro_rules! context_api {
+    ($client:ty, [$($async:tt)?], $wait:ident) => {
+        impl Context<$client> {
+            /// Apply all pending changes in a **single transaction**, in the order
+            /// they were queued. Returns the total number of affected rows.
+            ///
+            /// * Success clears the pending changes.
+            /// * A definite failure persists nothing and keeps them, so the call can
+            ///   be repeated or the changes discarded.
+            /// * After `UnknownCommitOutcome` (or cancellation during the commit)
+            ///   every further call returns that error until `discard_changes()`:
+            ///   check the database first, since repeating could write twice.
+            pub $($async)? fn save_changes(&mut self) -> OrmResult<u64> {
+                crate::driver::$wait!(self.do_save_changes())
+            }
+
+            /// Execute a **trusted** SQL query and map the rows to entities.
+            pub $($async)? fn raw_query<T: Entity>(
+                &mut self,
+                sql: &str,
+                params: &[Param<'_>],
+            ) -> OrmResult<Vec<T>> {
+                crate::driver::$wait!(self.do_raw_query(sql, params))
+            }
+
+            /// Execute **trusted** SQL and return the number of affected rows.
+            pub $($async)? fn raw_execute(
+                &mut self,
+                sql: &str,
+                params: &[Param<'_>],
+            ) -> OrmResult<u64> {
+                crate::driver::$wait!(self.do_raw_execute(sql, params))
+            }
+
+            /// Begin a transaction with the server's default settings.
+            pub $($async)? fn begin_transaction(&mut self) -> OrmResult<Transaction<'_, $client>> {
+                crate::driver::$wait!(self.do_begin(&TransactionOptions::default()))
+            }
+
+            /// Begin a transaction with explicit isolation, access mode and timeouts.
+            pub $($async)? fn begin_transaction_with(
+                &mut self,
+                options: &TransactionOptions,
+            ) -> OrmResult<Transaction<'_, $client>> {
+                crate::driver::$wait!(self.do_begin(options))
+            }
+
+            // ─── Migrations & Schema Management ─────────────────
+
+            /// Bring the database in line with the given table definitions.
+            ///
+            /// Creates tables; adds columns, foreign keys and a missing primary key;
+            /// changes nullability and declared defaults. If the diff would drop or
+            /// convert anything, or existing rows do not satisfy a new constraint,
+            /// nothing is applied and an error says why. See
+            /// [`Migrator::auto_migrate_destructive`].
+            pub $($async)? fn migrate(&mut self, tables: &[TableDef]) -> OrmResult<MigrationResult> {
+                crate::driver::$wait!(self.migrator().do_auto_migrate(tables, false))
+            }
+
+            /// Preview what `migrate` finds, without changing anything.
+            pub $($async)? fn migration_sql(
+                &mut self,
+                tables: &[TableDef],
+            ) -> OrmResult<MigrationResult> {
+                crate::driver::$wait!(self.migrator().do_preview(tables))
+            }
+
+            /// Create missing tables; existing ones are not altered.
+            pub $($async)? fn ensure_created(&mut self, tables: &[TableDef]) -> OrmResult<u64> {
+                crate::driver::$wait!(self.migrator().do_ensure_tables(tables))
+            }
+
+            /// Drop these tables and their data. Fails, dropping nothing, if other
+            /// objects depend on them.
+            pub $($async)? fn ensure_deleted(&mut self, table_names: &[&str]) -> OrmResult<u64> {
+                crate::driver::$wait!(self.migrator().do_drop_tables(table_names, false))
+            }
+
+            /// Apply a named migration once. Returns `Ok(0)` if it was already applied
+            /// and an error if its operations have changed since. Raw SQL and
+            /// destructive operations need [`Migrator::apply_destructive`].
+            pub $($async)? fn apply_migration(
+                &mut self,
+                name: &str,
+                ops: &[MigrationOp],
+            ) -> OrmResult<u64> {
+                crate::driver::$wait!(self.migrator().do_apply(name, ops, false))
+            }
+
+            /// List all applied migration names, oldest first.
+            pub $($async)? fn applied_migrations(&mut self) -> OrmResult<Vec<String>> {
+                crate::driver::$wait!(self.migrator().do_applied())
+            }
+        }
+    };
+}
+crate::driver::for_each_provider!(context_api);
+
+#[cfg(feature = "sync")]
+impl DbContext {
+    /// Connect using an EF-style connection string; see [`DbConfig`] for its keys.
+    pub fn connect(conn_str: &str) -> OrmResult<Self> {
+        Self::connect_with(&DbConfig::from_connection_string(conn_str)?)
+    }
+
+    /// Connect using a `libpq`-style string or `postgres://` URL.
     ///
-    /// The closure receives a raw `postgres::Transaction`.
-    /// On success, the transaction is committed; on error, it rolls back.
+    /// `sslmode=require` connects with full verification against the system
+    /// roots (feature `tls-rustls`). Any other mode is plaintext.
+    pub fn connect_raw(pg_conn_str: &str) -> OrmResult<Self> {
+        let client = parse_raw(pg_conn_str)?.connect_sync()?;
+        Ok(Self::from_lease(Lease::owned(client), Vec::new()))
+    }
+
+    /// Connect using a `DbConfig` instance.
+    pub fn connect_with(config: &DbConfig) -> OrmResult<Self> {
+        let client = config.target()?.connect_sync()?;
+        Ok(Self::from_lease(Lease::owned(client), Vec::new()))
+    }
+
+    /// Create a context that owns an existing `postgres::Client`.
+    pub fn from_client(client: postgres::Client) -> OrmResult<Self> {
+        let client = crate::driver::BlockingClient {
+            inner: client,
+            statements: StatementCache::new(DEFAULT_CAPACITY, Arc::default()),
+        };
+        Ok(Self::from_lease(Lease::owned(client), Vec::new()))
+    }
+
+    /// Execute a closure within a transaction on the raw driver type.
     ///
-    /// ```ignore
-    /// ctx.transaction(|tx| {
-    ///     tx.execute("INSERT INTO users (name) VALUES ($1)", &[&"Alice"])?;
-    ///     tx.execute("INSERT INTO users (name) VALUES ($1)", &[&"Bob"])?;
-    ///     Ok(())
-    /// })?;
-    /// ```
+    /// Commits on `Ok` and rolls back on `Err`. If a statement failed but the
+    /// closure still returned `Ok`, the result is `TransactionAborted`. Prefer
+    /// [`begin_transaction`](Self::begin_transaction), which offers `DbSet`s.
     pub fn transaction<F, R>(&mut self, f: F) -> OrmResult<R>
     where
         F: FnOnce(&mut postgres::Transaction<'_>) -> OrmResult<R>,
     {
-        let mut tx = self.client.transaction()?;
+        use crate::error::OrmError;
+        let mut tx = self.lease.client().transaction()?;
         let result = f(&mut tx)?;
-        tx.commit()?;
+        // COMMIT of a failed transaction would silently roll back; this reports it.
+        tx.batch_execute("SELECT 1")
+            .map_err(|e| match OrmError::from_commit(e) {
+                OrmError::UnknownCommitOutcome(Some(e)) => OrmError::Postgres(e),
+                other => other,
+            })?;
+        tx.commit().map_err(OrmError::from_commit)?;
         Ok(result)
     }
 
-    // ─── Seeding ─────────────────────────────────────────
+    /// Run `f` in a transaction, repeating the **whole** closure when PostgreSQL
+    /// reports a serialization failure or deadlock.
+    ///
+    /// Nothing else is retried; in particular `UnknownCommitOutcome` is returned
+    /// as is. Side effects outside the database happen once per attempt.
+    pub fn with_retry<R>(
+        &mut self,
+        options: &TransactionOptions,
+        policy: &RetryPolicy,
+        mut f: impl FnMut(&mut Transaction<'_>) -> OrmResult<R>,
+    ) -> OrmResult<R> {
+        for attempt in 1.. {
+            let mut tx = self.begin_transaction_with(options)?;
+            let error = match f(&mut tx) {
+                Ok(value) => match tx.commit() {
+                    Ok(()) => return Ok(value),
+                    Err(e) => e,
+                },
+                Err(e) => {
+                    drop(tx);
+                    e
+                }
+            };
+            match policy.next(attempt, &error) {
+                Some(delay) => std::thread::sleep(delay),
+                None => return Err(error),
+            }
+        }
+        unreachable!("RetryPolicy::next ends the loop")
+    }
 
     /// Seed the database using a `DbSeeder` implementation.
-    ///
-    /// ```ignore
-    /// struct AppSeeder;
-    /// impl DbSeeder for AppSeeder {
-    ///     fn seed(ctx: &mut DbContext) -> OrmResult<()> {
-    ///         ctx.set::<User>().add(&User { id: 0, name: "Admin".into() })?;
-    ///         Ok(())
-    ///     }
-    /// }
-    /// ctx.seed::<AppSeeder>()?;
-    /// ```
-    pub fn seed<S: DbSeeder>(&mut self) -> OrmResult<()> {
+    pub fn seed<S: crate::seed::DbSeeder>(&mut self) -> OrmResult<()> {
         S::seed(self)
     }
+}
+
+#[cfg(feature = "async")]
+impl AsyncDbContext {
+    /// Connect using an EF-style connection string; see [`DbConfig`] for its keys.
+    pub async fn connect(conn_str: &str) -> OrmResult<Self> {
+        Self::connect_with(&DbConfig::from_connection_string(conn_str)?).await
+    }
+
+    /// Connect using a `DbConfig` instance. The connection is driven by a task on
+    /// the current Tokio runtime, which ends when this context is dropped.
+    ///
+    /// If a query future is dropped, the query keeps running on the server and
+    /// later operations wait for it. A pooled context does not have that problem.
+    pub async fn connect_with(config: &DbConfig) -> OrmResult<Self> {
+        let tasks = tokio_util::task::TaskTracker::new();
+        let client = config.target()?.connect_async(&tasks).await?;
+        Ok(Self::from_lease(Lease::owned(client), Vec::new()))
+    }
+}
+
+#[cfg(feature = "sync")]
+fn parse_raw(conn_str: &str) -> OrmResult<crate::config::Target> {
+    use crate::config::{Connector, Target};
+    // The driver's parse error may quote the input, so it is not passed on.
+    let pg: tokio_postgres::Config = conn_str
+        .parse()
+        .map_err(|_| crate::error::OrmError::Config("invalid connection string".into()))?;
+    let connector = if pg.get_ssl_mode() != tokio_postgres::config::SslMode::Require {
+        Connector::Plain
+    } else {
+        #[cfg(feature = "tls-rustls")]
+        let connector = Connector::Rustls(crate::tls::TlsConfig::system_roots()?.connector()?);
+        #[cfg(not(feature = "tls-rustls"))]
+        return Err(crate::error::OrmError::Config(
+            "sslmode=require needs the `tls-rustls` feature".into(),
+        ));
+        #[cfg(feature = "tls-rustls")]
+        connector
+    };
+    Ok(Target {
+        connect_timeout: pg.get_connect_timeout().copied(),
+        pg,
+        connector,
+        statement_cache: DEFAULT_CAPACITY,
+        counters: Arc::default(),
+        abandoned: Arc::default(),
+    })
 }

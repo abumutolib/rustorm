@@ -1,9 +1,11 @@
 [package]
 name = "rustorm-macros"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
+rust-version = "1.85"
 description = "Derive macros for rustorm Entity Framework-style ORM"
 license = "MIT"
+repository = "https://github.com/abumutolib/rustorm"
 
 [lib]
 proc-macro = true

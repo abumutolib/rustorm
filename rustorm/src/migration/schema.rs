@@ -1,3 +1,6 @@
+use crate::driver::Driver;
+use crate::error::OrmResult;
+use crate::sql::{ident_parts, quote_exact, quote_ident};
 use std::fmt;
 
 /// Describes a single column in a table schema.
@@ -5,7 +8,7 @@ use std::fmt;
 pub struct ColumnDef {
     /// Column name in the database
     pub name: String,
-    /// SQL type string (e.g., "INTEGER", "TEXT", "SERIAL")
+    /// SQL type string (e.g., "INTEGER", "TEXT", "SERIAL"); trusted, not quoted
     pub sql_type: String,
     /// Whether this column is the primary key
     pub is_primary_key: bool,
@@ -13,18 +16,38 @@ pub struct ColumnDef {
     pub nullable: bool,
     /// Whether this column is auto-increment (SERIAL/BIGSERIAL)
     pub is_auto_increment: bool,
+    /// Default expression, e.g. `now()`; trusted, not quoted. In a definition from code,
+    /// `None` means "not managed": a default found in the database is left alone.
+    pub default: Option<String>,
+}
+
+impl ColumnDef {
+    fn definition(&self, name: &str) -> String {
+        let key = if self.is_primary_key {
+            " PRIMARY KEY"
+        } else {
+            ""
+        };
+        format!("{}{key}", self.definition_without_key(name))
+    }
+
+    pub(crate) fn definition_without_key(&self, name: &str) -> String {
+        let null = if self.nullable && !self.is_primary_key {
+            ""
+        } else {
+            " NOT NULL"
+        };
+        let default = match &self.default {
+            Some(expression) => format!(" DEFAULT {expression}"),
+            None => String::new(),
+        };
+        format!("{name} {}{null}{default}", self.sql_type)
+    }
 }
 
 impl fmt::Display for ColumnDef {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{} {}", self.name, self.sql_type)?;
-        if self.is_primary_key {
-            write!(f, " PRIMARY KEY")?;
-        }
-        if !self.nullable && !self.is_primary_key {
-            write!(f, " NOT NULL")?;
-        }
-        Ok(())
+        f.write_str(&self.definition(&self.name))
     }
 }
 
@@ -39,10 +62,30 @@ pub struct ForeignKeyConstraint {
     pub referenced_column: String,
 }
 
+impl ForeignKeyConstraint {
+    pub(crate) fn constraint_sql(&self, table: &str) -> OrmResult<String> {
+        Ok(format!(
+            "CONSTRAINT {} FOREIGN KEY ({}) REFERENCES {} ({})",
+            constraint_name(table, &self.column)?,
+            quote_ident(&self.column)?,
+            quote_ident(&self.referenced_table)?,
+            quote_ident(&self.referenced_column)?
+        ))
+    }
+}
+
+/// `fk_<table>_<column>`, quoted. PostgreSQL truncates long names consistently
+/// on creation and on lookup.
+pub(crate) fn constraint_name(table: &str, column: &str) -> OrmResult<String> {
+    let table = ident_parts(table)?.pop().unwrap_or_default();
+    let column = ident_parts(column)?.pop().unwrap_or_default();
+    Ok(quote_exact(&format!("fk_{table}_{column}")))
+}
+
 /// Describes the full schema of a single database table.
 #[derive(Debug, Clone)]
 pub struct TableDef {
-    /// Table name
+    /// Table name, optionally `schema.table`
     pub name: String,
     /// Column definitions
     pub columns: Vec<ColumnDef>,
@@ -56,123 +99,123 @@ impl TableDef {
         self.columns.iter().find(|c| c.name == name)
     }
 
-    /// Generate the CREATE TABLE SQL statement.
-    pub fn to_create_sql(&self) -> String {
-        let mut parts: Vec<String> = Vec::new();
-
-        for col in &self.columns {
-            let mut col_sql = format!("{} {}", col.name, col.sql_type);
-            if col.is_primary_key {
-                col_sql.push_str(" PRIMARY KEY");
-            }
-            if !col.nullable && !col.is_primary_key && !col.is_auto_increment {
-                col_sql.push_str(" NOT NULL");
-            }
-            parts.push(col_sql);
+    /// Generate the CREATE TABLE SQL statement. Fails on an invalid identifier.
+    pub fn try_to_create_sql(&self) -> OrmResult<String> {
+        let mut parts = Vec::new();
+        for column in &self.columns {
+            parts.push(column.definition(&quote_ident(&column.name)?));
         }
-
         for fk in &self.foreign_keys {
-            parts.push(format!(
-                "CONSTRAINT fk_{}_{} FOREIGN KEY ({}) REFERENCES {} ({})",
-                self.name, fk.column, fk.column, fk.referenced_table, fk.referenced_column
-            ));
+            parts.push(fk.constraint_sql(&self.name)?);
         }
-
-        format!(
+        Ok(format!(
             "CREATE TABLE IF NOT EXISTS {} (\n  {}\n)",
-            self.name,
+            quote_ident(&self.name)?,
             parts.join(",\n  ")
-        )
+        ))
     }
 
-    /// Generate the DROP TABLE SQL.
+    /// Like [`try_to_create_sql`](Self::try_to_create_sql).
+    ///
+    /// # Panics
+    /// If a table or column name is not a valid identifier; `#[derive(Entity)]`
+    /// checks them at compile time.
+    pub fn to_create_sql(&self) -> String {
+        self.try_to_create_sql().expect("valid identifiers")
+    }
+
+    /// Generate the DROP TABLE SQL, which fails while other objects depend on the table.
+    ///
+    /// # Panics
+    /// If the table name is not a valid identifier.
     pub fn to_drop_sql(&self) -> String {
-        format!("DROP TABLE IF EXISTS {} CASCADE", self.name)
+        let table = quote_ident(&self.name).expect("valid identifiers");
+        format!("DROP TABLE IF EXISTS {table}")
     }
 }
 
-/// Reads the actual schema of a table from the database via `information_schema`.
+/// Read a table's schema from the catalog. `None` if it does not exist.
 ///
-/// Returns `None` if the table does not exist.
+/// An unqualified name is looked up through `search_path`, as in queries.
+/// Constraints spanning several columns are not represented.
+#[cfg(feature = "sync")]
 pub fn read_table_schema(
-    client: &mut postgres::Client,
+    client: &mut crate::driver::BlockingClient,
     table_name: &str,
-) -> crate::error::OrmResult<Option<TableDef>> {
-    // Check if table exists
-    let exists_sql = "SELECT EXISTS (
-        SELECT 1 FROM information_schema.tables
-        WHERE table_schema = 'public' AND table_name = $1
-    )";
-    let exists: bool = client.query_one(exists_sql, &[&table_name])?.get(0);
-    if !exists {
+) -> OrmResult<Option<TableDef>> {
+    crate::driver::block_ready(load_table(client, table_name))
+}
+
+pub(crate) async fn load_table<C: Driver>(
+    client: &mut C,
+    table_name: &str,
+) -> OrmResult<Option<TableDef>> {
+    let quoted = quote_ident(table_name)?;
+    let rows = client
+        .query("SELECT to_regclass($1)::oid", &[&quoted])
+        .await?;
+    let Some(oid) = rows[0].try_get::<_, Option<u32>>(0)? else {
         return Ok(None);
-    }
+    };
 
-    // Read columns
-    let col_sql = "SELECT column_name, data_type, udt_name, is_nullable, column_default
-        FROM information_schema.columns
-        WHERE table_schema = 'public' AND table_name = $1
-        ORDER BY ordinal_position";
-    let col_rows = client.query(col_sql, &[&table_name])?;
-
-    // Read primary key columns
-    let pk_sql = "SELECT kcu.column_name
-        FROM information_schema.table_constraints tc
-        JOIN information_schema.key_column_usage kcu
-          ON tc.constraint_name = kcu.constraint_name
-        WHERE tc.table_schema = 'public'
-          AND tc.table_name = $1
-          AND tc.constraint_type = 'PRIMARY KEY'";
-    let pk_rows = client.query(pk_sql, &[&table_name])?;
-    let pk_columns: Vec<String> = pk_rows.iter().map(|r| r.get::<_, String>(0)).collect();
-
+    let rows = client
+        .query(
+            "SELECT a.attname::text, t.typname::text, format_type(a.atttypid, a.atttypmod),
+                    NOT a.attnotnull,
+                    COALESCE(pg_get_expr(d.adbin, d.adrelid) LIKE 'nextval(%', FALSE)
+                        OR a.attidentity <> '',
+                    CASE WHEN a.attgenerated = '' THEN pg_get_expr(d.adbin, d.adrelid) END,
+                    EXISTS (SELECT 1 FROM pg_constraint c
+                            WHERE c.conrelid = a.attrelid AND c.contype = 'p'
+                              AND a.attnum = ANY (c.conkey))
+             FROM pg_attribute a
+             JOIN pg_type t ON t.oid = a.atttypid
+             LEFT JOIN pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum
+             WHERE a.attrelid = $1 AND a.attnum > 0 AND NOT a.attisdropped
+             ORDER BY a.attnum",
+            &[&oid],
+        )
+        .await?;
     let mut columns = Vec::new();
-    for row in &col_rows {
-        let name: String = row.get("column_name");
-        let udt_name: String = row.get("udt_name");
-        let is_nullable: String = row.get("is_nullable");
-        let default: Option<String> = row.get("column_default");
-
-        let is_pk = pk_columns.contains(&name);
-        let is_auto = default
-            .as_ref()
-            .map(|d| d.contains("nextval"))
-            .unwrap_or(false);
-
-        let sql_type = normalize_pg_type(&udt_name, is_auto);
-
+    for row in &rows {
+        let is_auto_increment = row.try_get(4)?;
         columns.push(ColumnDef {
-            name,
-            sql_type,
-            is_primary_key: is_pk,
-            nullable: is_nullable == "YES",
-            is_auto_increment: is_auto,
+            name: row.try_get(0)?,
+            sql_type: normalize_pg_type(row.try_get(1)?, row.try_get(2)?, is_auto_increment),
+            nullable: row.try_get(3)?,
+            is_auto_increment,
+            // The sequence behind an auto-increment column is not a default of its own.
+            default: row
+                .try_get::<_, Option<_>>(5)?
+                .filter(|_| !is_auto_increment),
+            is_primary_key: row.try_get(6)?,
         });
     }
 
-    // Read foreign keys
-    let fk_sql = "SELECT
-            kcu.column_name,
-            ccu.table_name AS referenced_table,
-            ccu.column_name AS referenced_column
-        FROM information_schema.table_constraints tc
-        JOIN information_schema.key_column_usage kcu
-          ON tc.constraint_name = kcu.constraint_name
-        JOIN information_schema.constraint_column_usage ccu
-          ON tc.constraint_name = ccu.constraint_name
-        WHERE tc.table_schema = 'public'
-          AND tc.table_name = $1
-          AND tc.constraint_type = 'FOREIGN KEY'";
-    let fk_rows = client.query(fk_sql, &[&table_name])?;
-
-    let foreign_keys: Vec<ForeignKeyConstraint> = fk_rows
-        .iter()
-        .map(|r| ForeignKeyConstraint {
-            column: r.get("column_name"),
-            referenced_table: r.get("referenced_table"),
-            referenced_column: r.get("referenced_column"),
-        })
-        .collect();
+    let rows = client
+        .query(
+            "SELECT a.attname::text,
+                    CASE WHEN pg_table_is_visible(r.oid) THEN r.relname::text
+                         ELSE n.nspname || '.' || r.relname END,
+                    f.attname::text
+             FROM pg_constraint c
+             JOIN pg_class r ON r.oid = c.confrelid
+             JOIN pg_namespace n ON n.oid = r.relnamespace
+             JOIN pg_attribute a ON a.attrelid = c.conrelid AND a.attnum = c.conkey[1]
+             JOIN pg_attribute f ON f.attrelid = c.confrelid AND f.attnum = c.confkey[1]
+             WHERE c.conrelid = $1 AND c.contype = 'f' AND cardinality(c.conkey) = 1
+             ORDER BY c.conname",
+            &[&oid],
+        )
+        .await?;
+    let mut foreign_keys = Vec::new();
+    for row in &rows {
+        foreign_keys.push(ForeignKeyConstraint {
+            column: row.try_get(0)?,
+            referenced_table: row.try_get(1)?,
+            referenced_column: row.try_get(2)?,
+        });
+    }
 
     Ok(Some(TableDef {
         name: table_name.to_string(),
@@ -181,30 +224,27 @@ pub fn read_table_schema(
     }))
 }
 
-/// Normalize a PostgreSQL `udt_name` to a canonical SQL type string.
-fn normalize_pg_type(udt_name: &str, is_auto: bool) -> String {
-    if is_auto {
-        return match udt_name {
-            "int8" => "BIGSERIAL".to_string(),
-            _ => "SERIAL".to_string(),
-        };
+/// The spelling Rustorm uses for a catalog type; `full` is `format_type`'s output.
+fn normalize_pg_type(typname: &str, full: &str, is_auto: bool) -> String {
+    if let Some(element) = typname.strip_prefix('_') {
+        let element_full = full.strip_suffix("[]").unwrap_or(full);
+        return format!("{}[]", normalize_pg_type(element, element_full, false));
     }
-    match udt_name {
-        "int2" => "SMALLINT".to_string(),
-        "int4" => "INTEGER".to_string(),
-        "int8" => "BIGINT".to_string(),
-        "float4" => "REAL".to_string(),
-        "float8" => "DOUBLE PRECISION".to_string(),
-        "bool" => "BOOLEAN".to_string(),
-        "text" => "TEXT".to_string(),
-        "varchar" => "VARCHAR".to_string(),
-        "timestamp" => "TIMESTAMP".to_string(),
-        "timestamptz" => "TIMESTAMPTZ".to_string(),
-        "date" => "DATE".to_string(),
-        "uuid" => "UUID".to_string(),
-        "json" => "JSON".to_string(),
-        "jsonb" => "JSONB".to_string(),
-        "bytea" => "BYTEA".to_string(),
-        other => other.to_uppercase(),
+    match (typname, is_auto) {
+        ("int2", true) => "SMALLSERIAL",
+        ("int4", true) => "SERIAL",
+        ("int8", true) => "BIGSERIAL",
+        ("int2", _) => "SMALLINT",
+        ("int4", _) => "INTEGER",
+        ("int8", _) => "BIGINT",
+        ("float4", _) => "REAL",
+        ("float8", _) => "DOUBLE PRECISION",
+        ("bool", _) => "BOOLEAN",
+        ("timestamp", _) if !full.contains('(') => "TIMESTAMP",
+        ("timestamptz", _) if !full.contains('(') => "TIMESTAMPTZ",
+        ("time", _) if !full.contains('(') => "TIME",
+        ("varchar", _) => return full.to_uppercase().replace("CHARACTER VARYING", "VARCHAR"),
+        _ => return full.to_uppercase(),
     }
+    .to_string()
 }
